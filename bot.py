@@ -137,8 +137,8 @@ def _resolve_chromedriver_service():
         return ChromeService(executable_path=CHROME_DRIVER_PATH)
 
     # fallback to webdriver-manager for Chromium
-    from webdriver_manager.chrome import ChromeDriverManager
     from webdriver_manager.core.utils import ChromeType
+    from webdriver_manager.chrome import ChromeDriverManager
     driver_path = ChromeDriverManager(chrome_type=ChromeType.CHROMIUM).install()
     logger.info(f"Downloaded ChromiumDriver to {driver_path}")
     return ChromeService(executable_path=driver_path)
