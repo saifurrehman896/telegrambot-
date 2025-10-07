@@ -1,0 +1,53 @@
+# Python cache and bytecode
+__pycache__/
+*.py[cod]
+*$py.class
+
+# Virtual environment
+venv/
+.env/
+.venv/
+
+# Environment variables and secrets
+*.env
+*.env.*
+.envrc
+
+# IDE and editor settings
+.vscode/
+.idea/
+*.swp
+
+# Logs
+*.log
+logs/
+*.pid
+
+# OS files
+.DS_Store
+Thumbs.db
+
+# Python packaging
+build/
+dist/
+*.egg-info/
+
+# Docker
+*.pid
+*.seed
+*.bak
+*.tmp
+*.temp
+*.old
+docker-compose.override.yml
+
+# Cache and temporary files
+.cache/
+.tmp/
+*.bak
+*.tmp
+*.temp
+*.old
+
+# Data and credentials
+twitter_cookies.pkl
