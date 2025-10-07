@@ -651,14 +651,10 @@ def main():
         logger.info("Testing connection to Telegram API...")
         logger.info("=" * 60)
 
-        # Run with error handling for network issues
+        # Run polling (timeout settings are already configured in builder)
         app.run_polling(
             allowed_updates=Update.ALL_TYPES,
-            drop_pending_updates=True,
-            timeout=30,
-            pool_timeout=30,
-            connect_timeout=30,
-            read_timeout=30,
+            drop_pending_updates=True
         )
 
     except KeyboardInterrupt:
