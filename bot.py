@@ -105,15 +105,20 @@ def get_driver(headless=True):
         if headless:
             options.add_argument("--headless=new")
 
+        # Create unique user data directory for each session
+        import tempfile
+        user_data_dir = tempfile.mkdtemp(prefix="chrome_user_data_")
+
         options.add_argument("--no-sandbox")
         options.add_argument("--disable-dev-shm-usage")
         options.add_argument("--window-size=1920,1080")
         options.add_argument("--disable-blink-features=AutomationControlled")
         options.add_argument("--disable-software-rasterizer")
         options.add_argument("--disable-extensions")
-        options.add_argument("--remote-debugging-port=9222")
+        options.add_argument(f"--user-data-dir={user_data_dir}")
         options.add_argument("--disable-setuid-sandbox")
         options.add_argument("--disable-gpu")
+        options.add_argument("--disable-dev-shm-usage")
         options.add_argument("--user-agent=Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36")
 
         # Find Chrome/Chromium binary
@@ -185,6 +190,7 @@ def load_cookies(driver):
 def scrape_replies(username, keyword="$Broke", login_user=None, login_pass=None, headless=True):
     """Scrape user's replies to find keyword and return parent tweet link"""
     driver = None
+    user_data_dir = None
     try:
         logger.info(f"Scraping replies for @{username} looking for '{keyword}'...")
         driver = get_driver(headless=headless)
@@ -236,13 +242,25 @@ def scrape_replies(username, keyword="$Broke", login_user=None, login_pass=None,
         return None
     finally:
         if driver:
-            driver.quit()
-            logger.debug("Driver closed")
+            try:
+                # Get user data dir before quitting
+                if hasattr(driver, 'capabilities'):
+                    user_data_dir = driver.capabilities.get('chrome', {}).get('userDataDir')
+                driver.quit()
+                logger.debug("Driver closed")
+
+                # Clean up temp directory
+                if user_data_dir and os.path.exists(user_data_dir):
+                    shutil.rmtree(user_data_dir, ignore_errors=True)
+                    logger.debug(f"Cleaned up temp directory: {user_data_dir}")
+            except Exception as e:
+                logger.warning(f"Error during cleanup: {e}")
 
 
 def check_retweet(username, task_url, login_user=None, login_pass=None, headless=True):
     """Check if user has retweeted the specified tweet"""
     driver = None
+    user_data_dir = None
     try:
         logger.info(f"Checking if @{username} retweeted: {task_url}")
         driver = get_driver(headless=headless)
@@ -272,8 +290,19 @@ def check_retweet(username, task_url, login_user=None, login_pass=None, headless
         return False
     finally:
         if driver:
-            driver.quit()
-            logger.debug("Driver closed")
+            try:
+                # Get user data dir before quitting
+                if hasattr(driver, 'capabilities'):
+                    user_data_dir = driver.capabilities.get('chrome', {}).get('userDataDir')
+                driver.quit()
+                logger.debug("Driver closed")
+
+                # Clean up temp directory
+                if user_data_dir and os.path.exists(user_data_dir):
+                    shutil.rmtree(user_data_dir, ignore_errors=True)
+                    logger.debug(f"Cleaned up temp directory: {user_data_dir}")
+            except Exception as e:
+                logger.warning(f"Error during cleanup: {e}")
 
 
 # ---------------- TELEGRAM BOT ----------------
