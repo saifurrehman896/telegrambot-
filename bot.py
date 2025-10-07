@@ -2,7 +2,6 @@ import logging
 import os
 import pickle
 import shutil
-import tempfile
 import time
 
 import requests
@@ -28,18 +27,14 @@ from selenium import webdriver
 from selenium.webdriver.common.by import By
 from selenium.webdriver.common.keys import Keys
 from selenium.webdriver.chrome.service import Service as ChromeService
-from selenium.webdriver.firefox.service import Service as FirefoxService
-from selenium.webdriver.firefox.options import Options as FirefoxOptions
+
+from webdriver_manager.chrome import ChromeDriverManager
+from selenium.webdriver.chrome.service import Service as ChromeService
 
 try:
     from webdriver_manager.chrome import ChromeDriverManager
 except ImportError:
     ChromeDriverManager = None
-
-try:
-    from webdriver_manager.firefox import GeckoDriverManager
-except ImportError:
-    GeckoDriverManager = None
 
 # ---------------- CONFIG ----------------
 COOKIE_FILE = "twitter_cookies.pkl"
@@ -71,12 +66,7 @@ X_LOGIN_PASS = os.getenv("X_LOGIN_PASS")
 PROXY_URL = os.getenv("PROXY_URL")  # Optional proxy support
 CHROME_BINARY = os.getenv("CHROME_BINARY")
 CHROME_DRIVER_PATH = os.getenv("CHROME_DRIVER_PATH")
-CHROME_PROFILE_STRATEGY = os.getenv("CHROME_PROFILE_STRATEGY", "none").lower()
-CHROME_PROFILE_BASE = os.getenv("CHROME_PROFILE_BASE")
 CHROME_MAX_ATTEMPTS = int(os.getenv("CHROME_MAX_ATTEMPTS", "3"))
-SELENIUM_BROWSER = os.getenv("SELENIUM_BROWSER", "chrome").lower()
-FIREFOX_BINARY = os.getenv("FIREFOX_BINARY")
-GECKO_DRIVER_PATH = os.getenv("GECKO_DRIVER_PATH")
 
 # Validate critical environment variables
 if not TELEGRAM_TOKEN:
@@ -119,31 +109,6 @@ def get_next_task_id():
         raise
 
 
-def _resolve_user_data_dir(strategy: str):
-    """Determine which Chrome profile directory strategy to use.
-
-    Returns a tuple of (path or None, should_cleanup_on_exit).
-    """
-    strategy = strategy or "none"
-
-    if strategy == "none":
-        return None, False
-
-    if strategy == "persistent":
-        if not CHROME_PROFILE_BASE:
-            logger.warning(
-                "CHROME_PROFILE_STRATEGY set to 'persistent' but CHROME_PROFILE_BASE missing; falling back to temp."
-            )
-            return _resolve_user_data_dir("temp")
-        os.makedirs(CHROME_PROFILE_BASE, exist_ok=True)
-        return CHROME_PROFILE_BASE, False
-
-    # Default to temporary profiles
-    base_dir = CHROME_PROFILE_BASE or tempfile.gettempdir()
-    os.makedirs(base_dir, exist_ok=True)
-    return tempfile.mkdtemp(prefix="chrome_profile_", dir=base_dir), True
-
-
 def _resolve_chrome_binary():
     """Locate Chrome/Chromium binary."""
     if CHROME_BINARY:
@@ -165,20 +130,10 @@ def _resolve_chrome_binary():
 
 
 def _resolve_chromedriver_service():
-    """Build a ChromeService with optional custom chromedriver path."""
-    if CHROME_DRIVER_PATH and os.path.exists(CHROME_DRIVER_PATH):
-        logger.info(f"Using ChromeDriver from CHROME_DRIVER_PATH env: {CHROME_DRIVER_PATH}")
-        return ChromeService(executable_path=CHROME_DRIVER_PATH)
-
-    try:
-        return ChromeService()
-    except Exception as service_error:
-        if ChromeDriverManager:
-            logger.warning(f"Selenium Manager failed ({service_error}); trying webdriver-manager.")
-            driver_path = ChromeDriverManager().install()
-            logger.info(f"Downloaded ChromeDriver to {driver_path}")
-            return ChromeService(executable_path=driver_path)
-        raise
+    """Always use webdriver-manager to match local Chromium version"""
+    driver_path = ChromeDriverManager().install()
+    logger.info(f"Downloaded ChromeDriver to {driver_path}")
+    return ChromeService(executable_path=driver_path)
 
 
 def _get_chrome_driver(headless=True):
@@ -188,17 +143,11 @@ def _get_chrome_driver(headless=True):
     last_exception = None
 
     for attempt in range(1, attempts + 1):
-        user_data_dir, cleanup_profile = _resolve_user_data_dir(
-            CHROME_PROFILE_STRATEGY if attempt == 1 else "none"
-        )
-        if user_data_dir:
-            logger.debug(f"Using user data directory: {user_data_dir}")
-
         try:
             options = webdriver.ChromeOptions()
 
             if headless:
-                options.add_argument("--headless=new")
+                options.add_argument("--headless")
 
             options.add_argument("--no-sandbox")
             options.add_argument("--disable-dev-shm-usage")
@@ -214,11 +163,6 @@ def _get_chrome_driver(headless=True):
                 "--user-agent=Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"
             )
 
-            if user_data_dir:
-                options.add_argument(f"--user-data-dir={user_data_dir}")
-            else:
-                logger.debug("Launching Chrome without custom user data dir")
-
             binary_path = _resolve_chrome_binary()
             if binary_path:
                 options.binary_location = binary_path
@@ -226,100 +170,22 @@ def _get_chrome_driver(headless=True):
             service = _resolve_chromedriver_service()
 
             driver = webdriver.Chrome(service=service, options=options)
-            driver.user_data_dir = user_data_dir if cleanup_profile else None
             logger.info("✅ Chrome driver initialized successfully")
             return driver
         except Exception as e:
             last_exception = e
-            message = str(e).lower()
-
-            if user_data_dir and cleanup_profile:
-                shutil.rmtree(user_data_dir, ignore_errors=True)
-
-            if (
-                "user data directory is already in use" in message
-                and attempt < attempts
-                and CHROME_PROFILE_STRATEGY != "none"
-            ):
-                logger.warning(
-                    f"Chrome reported profile directory in use (attempt {attempt}/{attempts}). "
-                    "Retrying without custom profile..."
-                )
+            logger.error(f"❌ Failed to initialize Chrome driver: {e}")
+            if attempt < attempts:
                 time.sleep(1)
                 continue
-
-            logger.error(f"❌ Failed to initialize Chrome driver: {e}")
             break
 
     if last_exception:
         raise last_exception
 
 
-def _resolve_firefox_binary():
-    """Locate Firefox binary."""
-    if FIREFOX_BINARY:
-        if os.path.exists(FIREFOX_BINARY) and os.access(FIREFOX_BINARY, os.X_OK):
-            logger.info(f"Using Firefox binary from FIREFOX_BINARY env: {FIREFOX_BINARY}")
-            return FIREFOX_BINARY
-        logger.warning(
-            f"FIREFOX_BINARY is set to '{FIREFOX_BINARY}' but it is not an executable file; ignoring."
-        )
-
-    for candidate in ("firefox", "firefox-esr"):
-        path = shutil.which(candidate)
-        if path:
-            logger.info(f"Using Firefox binary: {path}")
-            return path
-
-    logger.info("No explicit Firefox binary set; relying on Selenium defaults")
-    return None
-
-
-def _resolve_firefox_service():
-    """Build a FirefoxService with optional custom geckodriver path."""
-    if GECKO_DRIVER_PATH and os.path.exists(GECKO_DRIVER_PATH):
-        logger.info(f"Using geckodriver from GECKO_DRIVER_PATH env: {GECKO_DRIVER_PATH}")
-        return FirefoxService(executable_path=GECKO_DRIVER_PATH)
-
-    try:
-        return FirefoxService()
-    except Exception as service_error:
-        if GeckoDriverManager:
-            logger.warning(f"Selenium Manager failed ({service_error}); trying webdriver-manager.")
-            driver_path = GeckoDriverManager().install()
-            logger.info(f"Downloaded geckodriver to {driver_path}")
-            return FirefoxService(executable_path=driver_path)
-        raise
-
-
-def _get_firefox_driver(headless=True):
-    """Initialize Firefox WebDriver."""
-    options = FirefoxOptions()
-    if headless:
-        options.add_argument("-headless")
-
-    binary_path = _resolve_firefox_binary()
-    if binary_path:
-        options.binary_location = binary_path
-
-    service = _resolve_firefox_service()
-    driver = webdriver.Firefox(service=service, options=options)
-    driver.user_data_dir = None
-    logger.info("✅ Firefox driver initialized successfully")
-    return driver
-
-
 def get_driver(headless=True):
-    """Initialize Selenium WebDriver based on configured browser."""
-    browser = SELENIUM_BROWSER
-
-    if browser == "firefox":
-        logger.info("Launching Firefox WebDriver")
-        return _get_firefox_driver(headless=headless)
-
-    if browser != "chrome":
-        logger.warning(f"Unsupported browser '{browser}' requested; defaulting to Chrome.")
-
+    """Initialize Selenium WebDriver (Chrome only)."""
     return _get_chrome_driver(headless=headless)
 
 
@@ -374,7 +240,6 @@ def load_cookies(driver):
 def scrape_replies(username, keyword="$Broke", login_user=None, login_pass=None, headless=True):
     """Scrape user's replies to find keyword and return parent tweet link"""
     driver = None
-    user_data_dir = None
     try:
         logger.info(f"Scraping replies for @{username} looking for '{keyword}'...")
         driver = get_driver(headless=headless)
@@ -427,15 +292,8 @@ def scrape_replies(username, keyword="$Broke", login_user=None, login_pass=None,
     finally:
         if driver:
             try:
-                # Get user data dir from our custom attribute
-                user_data_dir = getattr(driver, 'user_data_dir', None)
                 driver.quit()
                 logger.debug("Driver closed")
-
-                # Clean up temp directory
-                if user_data_dir and os.path.exists(user_data_dir):
-                    shutil.rmtree(user_data_dir, ignore_errors=True)
-                    logger.debug(f"Cleaned up temp directory: {user_data_dir}")
             except Exception as e:
                 logger.warning(f"Error during cleanup: {e}")
 
@@ -443,7 +301,6 @@ def scrape_replies(username, keyword="$Broke", login_user=None, login_pass=None,
 def check_retweet(username, task_url, login_user=None, login_pass=None, headless=True):
     """Check if user has retweeted the specified tweet"""
     driver = None
-    user_data_dir = None
     try:
         logger.info(f"Checking if @{username} retweeted: {task_url}")
         driver = get_driver(headless=headless)
@@ -474,15 +331,8 @@ def check_retweet(username, task_url, login_user=None, login_pass=None, headless
     finally:
         if driver:
             try:
-                # Get user data dir from our custom attribute
-                user_data_dir = getattr(driver, 'user_data_dir', None)
                 driver.quit()
                 logger.debug("Driver closed")
-
-                # Clean up temp directory
-                if user_data_dir and os.path.exists(user_data_dir):
-                    shutil.rmtree(user_data_dir, ignore_errors=True)
-                    logger.debug(f"Cleaned up temp directory: {user_data_dir}")
             except Exception as e:
                 logger.warning(f"Error during cleanup: {e}")
 
