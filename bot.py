@@ -1,6 +1,7 @@
 import logging
 import requests
 import os
+import uuid
 from pymongo import MongoClient
 from telegram import (
     Update, 
@@ -98,6 +99,9 @@ def get_next_task_id():
 
 def get_driver(headless=True):
     """Initialize Chrome WebDriver with appropriate options"""
+    import tempfile
+    import uuid
+
     try:
         logger.info(f"Initializing Chrome driver (headless={headless})...")
         options = webdriver.ChromeOptions()
@@ -105,9 +109,11 @@ def get_driver(headless=True):
         if headless:
             options.add_argument("--headless=new")
 
-        # Create unique user data directory for each session
-        import tempfile
-        user_data_dir = tempfile.mkdtemp(prefix="chrome_user_data_")
+        # Create unique user data directory with UUID to avoid conflicts
+        unique_id = str(uuid.uuid4())[:8]
+        user_data_dir = os.path.join(tempfile.gettempdir(), f"chrome_data_{unique_id}")
+        os.makedirs(user_data_dir, exist_ok=True)
+        logger.debug(f"Created user data directory: {user_data_dir}")
 
         options.add_argument("--no-sandbox")
         options.add_argument("--disable-dev-shm-usage")
@@ -118,7 +124,8 @@ def get_driver(headless=True):
         options.add_argument(f"--user-data-dir={user_data_dir}")
         options.add_argument("--disable-setuid-sandbox")
         options.add_argument("--disable-gpu")
-        options.add_argument("--disable-dev-shm-usage")
+        options.add_argument("--single-process")  # Help with resource management
+        options.add_argument("--disable-features=VizDisplayCompositor")
         options.add_argument("--user-agent=Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36")
 
         # Find Chrome/Chromium binary
@@ -132,10 +139,15 @@ def get_driver(headless=True):
             logger.info("Using default Chrome binary")
 
         driver = webdriver.Chrome(options=options)
+        # Store the user_data_dir in driver object for cleanup
+        driver.user_data_dir = user_data_dir
         logger.info("✅ Chrome driver initialized successfully")
         return driver
     except Exception as e:
         logger.error(f"❌ Failed to initialize Chrome driver: {e}")
+        # Clean up the directory if driver creation failed
+        if 'user_data_dir' in locals() and os.path.exists(user_data_dir):
+            shutil.rmtree(user_data_dir, ignore_errors=True)
         raise
 
 
@@ -243,9 +255,8 @@ def scrape_replies(username, keyword="$Broke", login_user=None, login_pass=None,
     finally:
         if driver:
             try:
-                # Get user data dir before quitting
-                if hasattr(driver, 'capabilities'):
-                    user_data_dir = driver.capabilities.get('chrome', {}).get('userDataDir')
+                # Get user data dir from our custom attribute
+                user_data_dir = getattr(driver, 'user_data_dir', None)
                 driver.quit()
                 logger.debug("Driver closed")
 
@@ -291,9 +302,8 @@ def check_retweet(username, task_url, login_user=None, login_pass=None, headless
     finally:
         if driver:
             try:
-                # Get user data dir before quitting
-                if hasattr(driver, 'capabilities'):
-                    user_data_dir = driver.capabilities.get('chrome', {}).get('userDataDir')
+                # Get user data dir from our custom attribute
+                user_data_dir = getattr(driver, 'user_data_dir', None)
                 driver.quit()
                 logger.debug("Driver closed")
 
