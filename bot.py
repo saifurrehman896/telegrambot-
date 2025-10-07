@@ -1,7 +1,12 @@
 import logging
-import requests
 import os
+import pickle
+import shutil
+import tempfile
+import time
 import uuid
+
+import requests
 from pymongo import MongoClient
 from telegram import (
     Update, 
@@ -23,9 +28,12 @@ from dotenv import load_dotenv
 from selenium import webdriver
 from selenium.webdriver.common.by import By
 from selenium.webdriver.common.keys import Keys
-import pickle
-import time
-import shutil
+from selenium.webdriver.chrome.service import Service as ChromeService
+
+try:
+    from webdriver_manager.chrome import ChromeDriverManager
+except ImportError:
+    ChromeDriverManager = None
 
 # ---------------- CONFIG ----------------
 COOKIE_FILE = "twitter_cookies.pkl"
@@ -55,6 +63,11 @@ MONGO_URI = os.getenv("MONGO_URI")
 X_LOGIN_USER = os.getenv("X_LOGIN_USER")
 X_LOGIN_PASS = os.getenv("X_LOGIN_PASS")
 PROXY_URL = os.getenv("PROXY_URL")  # Optional proxy support
+CHROME_BINARY = os.getenv("CHROME_BINARY")
+CHROME_DRIVER_PATH = os.getenv("CHROME_DRIVER_PATH")
+CHROME_PROFILE_STRATEGY = os.getenv("CHROME_PROFILE_STRATEGY", "none").lower()
+CHROME_PROFILE_BASE = os.getenv("CHROME_PROFILE_BASE")
+CHROME_MAX_ATTEMPTS = int(os.getenv("CHROME_MAX_ATTEMPTS", "3"))
 
 # Validate critical environment variables
 if not TELEGRAM_TOKEN:
@@ -97,17 +110,76 @@ def get_next_task_id():
         raise
 
 
-def get_driver(headless=True):
-    """Initialize Chrome WebDriver with appropriate options"""
-    import tempfile
+def _resolve_user_data_dir(strategy: str):
+    """Determine which Chrome profile directory strategy to use.
 
+    Returns a tuple of (path or None, should_cleanup_on_exit).
+    """
+    strategy = strategy or "none"
+
+    if strategy == "none":
+        return None, False
+
+    if strategy == "persistent":
+        if not CHROME_PROFILE_BASE:
+            logger.warning(
+                "CHROME_PROFILE_STRATEGY set to 'persistent' but CHROME_PROFILE_BASE missing; falling back to temp."
+            )
+            return _resolve_user_data_dir("temp")
+        os.makedirs(CHROME_PROFILE_BASE, exist_ok=True)
+        return CHROME_PROFILE_BASE, False
+
+    # Default to temporary profiles
+    base_dir = CHROME_PROFILE_BASE or tempfile.gettempdir()
+    os.makedirs(base_dir, exist_ok=True)
+    return tempfile.mkdtemp(prefix="chrome_profile_", dir=base_dir), True
+
+
+def _resolve_chrome_binary():
+    """Locate Chrome/Chromium binary."""
+    if CHROME_BINARY and os.path.exists(CHROME_BINARY):
+        logger.info(f"Using Chrome binary from CHROME_BINARY env: {CHROME_BINARY}")
+        return CHROME_BINARY
+
+    for candidate in ("google-chrome", "google-chrome-stable", "chromium-browser", "chromium"):
+        path = shutil.which(candidate)
+        if path:
+            logger.info(f"Using Chrome binary: {path}")
+            return path
+
+    logger.info("No explicit Chrome binary path set; relying on Selenium defaults")
+    return None
+
+
+def _resolve_chromedriver_service():
+    """Build a ChromeService with optional custom chromedriver path."""
+    if CHROME_DRIVER_PATH and os.path.exists(CHROME_DRIVER_PATH):
+        logger.info(f"Using ChromeDriver from CHROME_DRIVER_PATH env: {CHROME_DRIVER_PATH}")
+        return ChromeService(executable_path=CHROME_DRIVER_PATH)
+
+    try:
+        return ChromeService()
+    except Exception as service_error:
+        if ChromeDriverManager:
+            logger.warning(f"Selenium Manager failed ({service_error}); trying webdriver-manager.")
+            driver_path = ChromeDriverManager().install()
+            logger.info(f"Downloaded ChromeDriver to {driver_path}")
+            return ChromeService(executable_path=driver_path)
+        raise
+
+
+def get_driver(headless=True):
+    """Initialize Chrome WebDriver with appropriate options."""
     logger.info(f"Initializing Chrome driver (headless={headless})...")
-    max_attempts = 3
+    attempts = max(1, CHROME_MAX_ATTEMPTS)
     last_exception = None
 
-    for attempt in range(1, max_attempts + 1):
-        user_data_dir = tempfile.mkdtemp(prefix="chrome_data_")
-        logger.debug(f"Using user data directory: {user_data_dir}")
+    for attempt in range(1, attempts + 1):
+        user_data_dir, cleanup_profile = _resolve_user_data_dir(
+            CHROME_PROFILE_STRATEGY if attempt == 1 else "none"
+        )
+        if user_data_dir:
+            logger.debug(f"Using user data directory: {user_data_dir}")
 
         try:
             options = webdriver.ChromeOptions()
@@ -121,37 +193,44 @@ def get_driver(headless=True):
             options.add_argument("--disable-blink-features=AutomationControlled")
             options.add_argument("--disable-software-rasterizer")
             options.add_argument("--disable-extensions")
-            options.add_argument(f"--user-data-dir={user_data_dir}")
             options.add_argument("--disable-setuid-sandbox")
             options.add_argument("--disable-gpu")
-            options.add_argument("--single-process")  # Help with resource management
+            options.add_argument("--single-process")
             options.add_argument("--disable-features=VizDisplayCompositor")
             options.add_argument(
                 "--user-agent=Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"
             )
 
-            # Find Chrome/Chromium binary
-            if shutil.which("chromium-browser"):
-                options.binary_location = "/snap/bin/chromium"
-                logger.info("Using Chromium from /snap/bin/chromium")
-            elif shutil.which("chromium"):
-                options.binary_location = "/usr/bin/chromium"
-                logger.info("Using Chromium from /usr/bin/chromium")
+            if user_data_dir:
+                options.add_argument(f"--user-data-dir={user_data_dir}")
             else:
-                logger.info("Using default Chrome binary")
+                logger.debug("Launching Chrome without custom user data dir")
 
-            driver = webdriver.Chrome(options=options)
-            driver.user_data_dir = user_data_dir  # Store for cleanup
+            binary_path = _resolve_chrome_binary()
+            if binary_path:
+                options.binary_location = binary_path
+
+            service = _resolve_chromedriver_service()
+
+            driver = webdriver.Chrome(service=service, options=options)
+            driver.user_data_dir = user_data_dir if cleanup_profile else None
             logger.info("✅ Chrome driver initialized successfully")
             return driver
         except Exception as e:
             last_exception = e
             message = str(e).lower()
-            shutil.rmtree(user_data_dir, ignore_errors=True)
 
-            if "user data directory is already in use" in message and attempt < max_attempts:
+            if user_data_dir and cleanup_profile:
+                shutil.rmtree(user_data_dir, ignore_errors=True)
+
+            if (
+                "user data directory is already in use" in message
+                and attempt < attempts
+                and CHROME_PROFILE_STRATEGY != "none"
+            ):
                 logger.warning(
-                    f"Chrome reported profile directory in use (attempt {attempt}/{max_attempts}). Retrying..."
+                    f"Chrome reported profile directory in use (attempt {attempt}/{attempts}). "
+                    "Retrying without custom profile..."
                 )
                 time.sleep(1)
                 continue
