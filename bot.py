@@ -607,30 +607,32 @@ def main():
 
         logger.info("Building application...")
 
-        # Create custom request with increased timeouts
-        request = HTTPXRequest(
-            connection_pool_size=8,
-            connect_timeout=30.0,
-            read_timeout=30.0,
-            write_timeout=30.0,
-            pool_timeout=30.0,
-        )
-
         # Build app with increased timeouts and optional proxy
-        builder = (
-            ApplicationBuilder()
-            .token(TELEGRAM_TOKEN)
-            .request(request)
-            .connect_timeout(30.0)
-            .read_timeout(30.0)
-            .write_timeout(30.0)
-            .pool_timeout(30.0)
-        )
+        builder = ApplicationBuilder().token(TELEGRAM_TOKEN)
 
         # Add proxy if configured
         if PROXY_URL:
             logger.info(f"Using proxy: {PROXY_URL}")
-            builder = builder.proxy_url(PROXY_URL)
+            # Create custom request with proxy
+            request = HTTPXRequest(
+                connection_pool_size=8,
+                connect_timeout=30.0,
+                read_timeout=30.0,
+                write_timeout=30.0,
+                pool_timeout=30.0,
+            )
+            builder = builder.request(request).proxy_url(PROXY_URL)
+        else:
+            # No proxy - use timeout parameters directly
+            logger.debug("No proxy configured, using direct connection")
+            builder = (
+                builder
+                .connect_timeout(30.0)
+                .read_timeout(30.0)
+                .write_timeout(30.0)
+                .pool_timeout(30.0)
+                .connection_pool_size(8)
+            )
 
         app = builder.build()
 
