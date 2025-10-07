@@ -4,7 +4,6 @@ import pickle
 import shutil
 import tempfile
 import time
-import uuid
 
 import requests
 from pymongo import MongoClient
@@ -29,11 +28,18 @@ from selenium import webdriver
 from selenium.webdriver.common.by import By
 from selenium.webdriver.common.keys import Keys
 from selenium.webdriver.chrome.service import Service as ChromeService
+from selenium.webdriver.firefox.service import Service as FirefoxService
+from selenium.webdriver.firefox.options import Options as FirefoxOptions
 
 try:
     from webdriver_manager.chrome import ChromeDriverManager
 except ImportError:
     ChromeDriverManager = None
+
+try:
+    from webdriver_manager.firefox import GeckoDriverManager
+except ImportError:
+    GeckoDriverManager = None
 
 # ---------------- CONFIG ----------------
 COOKIE_FILE = "twitter_cookies.pkl"
@@ -68,6 +74,9 @@ CHROME_DRIVER_PATH = os.getenv("CHROME_DRIVER_PATH")
 CHROME_PROFILE_STRATEGY = os.getenv("CHROME_PROFILE_STRATEGY", "none").lower()
 CHROME_PROFILE_BASE = os.getenv("CHROME_PROFILE_BASE")
 CHROME_MAX_ATTEMPTS = int(os.getenv("CHROME_MAX_ATTEMPTS", "3"))
+SELENIUM_BROWSER = os.getenv("SELENIUM_BROWSER", "chrome").lower()
+FIREFOX_BINARY = os.getenv("FIREFOX_BINARY")
+GECKO_DRIVER_PATH = os.getenv("GECKO_DRIVER_PATH")
 
 # Validate critical environment variables
 if not TELEGRAM_TOKEN:
@@ -168,8 +177,8 @@ def _resolve_chromedriver_service():
         raise
 
 
-def get_driver(headless=True):
-    """Initialize Chrome WebDriver with appropriate options."""
+def _get_chrome_driver(headless=True):
+    """Initialize Chrome/Chromium WebDriver with appropriate options."""
     logger.info(f"Initializing Chrome driver (headless={headless})...")
     attempts = max(1, CHROME_MAX_ATTEMPTS)
     last_exception = None
@@ -240,6 +249,70 @@ def get_driver(headless=True):
 
     if last_exception:
         raise last_exception
+
+
+def _resolve_firefox_binary():
+    """Locate Firefox binary."""
+    if FIREFOX_BINARY and os.path.exists(FIREFOX_BINARY):
+        logger.info(f"Using Firefox binary from FIREFOX_BINARY env: {FIREFOX_BINARY}")
+        return FIREFOX_BINARY
+
+    for candidate in ("firefox", "firefox-esr"):
+        path = shutil.which(candidate)
+        if path:
+            logger.info(f"Using Firefox binary: {path}")
+            return path
+
+    logger.info("No explicit Firefox binary set; relying on Selenium defaults")
+    return None
+
+
+def _resolve_firefox_service():
+    """Build a FirefoxService with optional custom geckodriver path."""
+    if GECKO_DRIVER_PATH and os.path.exists(GECKO_DRIVER_PATH):
+        logger.info(f"Using geckodriver from GECKO_DRIVER_PATH env: {GECKO_DRIVER_PATH}")
+        return FirefoxService(executable_path=GECKO_DRIVER_PATH)
+
+    try:
+        return FirefoxService()
+    except Exception as service_error:
+        if GeckoDriverManager:
+            logger.warning(f"Selenium Manager failed ({service_error}); trying webdriver-manager.")
+            driver_path = GeckoDriverManager().install()
+            logger.info(f"Downloaded geckodriver to {driver_path}")
+            return FirefoxService(executable_path=driver_path)
+        raise
+
+
+def _get_firefox_driver(headless=True):
+    """Initialize Firefox WebDriver."""
+    options = FirefoxOptions()
+    if headless:
+        options.add_argument("-headless")
+
+    binary_path = _resolve_firefox_binary()
+    if binary_path:
+        options.binary_location = binary_path
+
+    service = _resolve_firefox_service()
+    driver = webdriver.Firefox(service=service, options=options)
+    driver.user_data_dir = None
+    logger.info("✅ Firefox driver initialized successfully")
+    return driver
+
+
+def get_driver(headless=True):
+    """Initialize Selenium WebDriver based on configured browser."""
+    browser = SELENIUM_BROWSER
+
+    if browser == "firefox":
+        logger.info("Launching Firefox WebDriver")
+        return _get_firefox_driver(headless=headless)
+
+    if browser != "chrome":
+        logger.warning(f"Unsupported browser '{browser}' requested; defaulting to Chrome.")
+
+    return _get_chrome_driver(headless=headless)
 
 
 def login_and_save_cookies(driver, username, password):
