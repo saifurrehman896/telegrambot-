@@ -3,6 +3,7 @@ import os
 import pickle
 import shutil
 import time
+import subprocess
 
 import requests
 from pymongo import MongoClient
@@ -130,11 +131,26 @@ def _resolve_chrome_binary():
 
 
 def _resolve_chromedriver_service():
-    """Always use webdriver-manager to match local Chromium version"""
-    driver_path = ChromeDriverManager().install()
-    logger.info(f"Downloaded ChromeDriver to {driver_path}")
+    """Use manual ChromeDriver if provided, else fallback to webdriver-manager."""
+    if CHROME_DRIVER_PATH and os.path.exists(CHROME_DRIVER_PATH):
+        logger.info(f"Using ChromeDriver from CHROME_DRIVER_PATH env: {CHROME_DRIVER_PATH}")
+        return ChromeService(executable_path=CHROME_DRIVER_PATH)
+
+    # fallback to webdriver-manager for Chromium
+    from webdriver_manager.chrome import ChromeDriverManager
+    from webdriver_manager.core.utils import ChromeType
+    driver_path = ChromeDriverManager(chrome_type=ChromeType.CHROMIUM).install()
+    logger.info(f"Downloaded ChromiumDriver to {driver_path}")
     return ChromeService(executable_path=driver_path)
 
+def _log_browser_versions():
+    try:
+        chrome_version = subprocess.check_output([CHROME_BINARY, "--version"]).decode().strip()
+        driver_version = subprocess.check_output([CHROME_DRIVER_PATH, "--version"]).decode().strip()
+        logger.info(f"🟢 Chromium binary: {chrome_version}")
+        logger.info(f"🟢 ChromeDriver: {driver_version}")
+    except Exception as e:
+        logger.warning(f"Could not fetch version info: {e}")
 
 def _get_chrome_driver(headless=True):
     """Initialize Chrome/Chromium WebDriver with appropriate options."""
@@ -169,6 +185,7 @@ def _get_chrome_driver(headless=True):
 
             service = _resolve_chromedriver_service()
 
+            _log_browser_versions()
             driver = webdriver.Chrome(service=service, options=options)
             logger.info("✅ Chrome driver initialized successfully")
             return driver
