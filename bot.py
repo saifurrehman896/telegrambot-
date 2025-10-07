@@ -131,17 +131,18 @@ def _resolve_chrome_binary():
 
 
 def _resolve_chromedriver_service():
-    """Use manual ChromeDriver if provided, else fallback to webdriver-manager."""
+    """Use manual ChromeDriver if provided, else fallback to webdriver-manager default."""
     if CHROME_DRIVER_PATH and os.path.exists(CHROME_DRIVER_PATH):
         logger.info(f"Using ChromeDriver from CHROME_DRIVER_PATH env: {CHROME_DRIVER_PATH}")
         return ChromeService(executable_path=CHROME_DRIVER_PATH)
 
-    # fallback to webdriver-manager for Chromium
-    from webdriver_manager.core.utils import ChromeType
-    from webdriver_manager.chrome import ChromeDriverManager
-    driver_path = ChromeDriverManager(chrome_type=ChromeType.CHROMIUM).install()
-    logger.info(f"Downloaded ChromiumDriver to {driver_path}")
-    return ChromeService(executable_path=driver_path)
+    # fallback (generic webdriver-manager, no ChromeType needed)
+    if ChromeDriverManager:
+        driver_path = ChromeDriverManager().install()
+        logger.info(f"Downloaded ChromeDriver to {driver_path}")
+        return ChromeService(executable_path=driver_path)
+
+    raise RuntimeError("No ChromeDriver available")
 
 def _log_browser_versions():
     try:
