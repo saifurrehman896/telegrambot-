@@ -316,7 +316,7 @@ async def button(update: Update, context: ContextTypes.DEFAULT_TYPE):
         username = user["x_username"]
 
         try:
-            parent_link = scrape_replies(username, "$Broke", X_LOGIN_USER, X_LOGIN_PASS, True)
+            parent_link = scrape_replies(username, "$Broke", X_LOGIN_USER, X_LOGIN_PASS, False)
             retweeted = check_retweet(username, task_url, X_LOGIN_USER, X_LOGIN_PASS, True)
 
             if parent_link and task_url in parent_link and retweeted:
