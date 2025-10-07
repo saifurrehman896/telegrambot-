@@ -51,3 +51,11 @@ docker-compose.override.yml
 
 # Data and credentials
 twitter_cookies.pkl
+
+# Ignore local test & binaries
+chromedriver-linux64.zip
+chromedriver-linux64/
+google-chrome-stable_current_amd64.deb*
+t1.py
+test_selenium.py
+
