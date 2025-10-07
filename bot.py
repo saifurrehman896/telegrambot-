@@ -100,55 +100,67 @@ def get_next_task_id():
 def get_driver(headless=True):
     """Initialize Chrome WebDriver with appropriate options"""
     import tempfile
-    import uuid
 
-    try:
-        logger.info(f"Initializing Chrome driver (headless={headless})...")
-        options = webdriver.ChromeOptions()
+    logger.info(f"Initializing Chrome driver (headless={headless})...")
+    max_attempts = 3
+    last_exception = None
 
-        if headless:
-            options.add_argument("--headless=new")
+    for attempt in range(1, max_attempts + 1):
+        user_data_dir = tempfile.mkdtemp(prefix="chrome_data_")
+        logger.debug(f"Using user data directory: {user_data_dir}")
 
-        # Create unique user data directory with UUID to avoid conflicts
-        unique_id = str(uuid.uuid4())[:8]
-        user_data_dir = os.path.join(tempfile.gettempdir(), f"chrome_data_{unique_id}")
-        os.makedirs(user_data_dir, exist_ok=True)
-        logger.debug(f"Created user data directory: {user_data_dir}")
+        try:
+            options = webdriver.ChromeOptions()
 
-        options.add_argument("--no-sandbox")
-        options.add_argument("--disable-dev-shm-usage")
-        options.add_argument("--window-size=1920,1080")
-        options.add_argument("--disable-blink-features=AutomationControlled")
-        options.add_argument("--disable-software-rasterizer")
-        options.add_argument("--disable-extensions")
-        options.add_argument(f"--user-data-dir={user_data_dir}")
-        options.add_argument("--disable-setuid-sandbox")
-        options.add_argument("--disable-gpu")
-        options.add_argument("--single-process")  # Help with resource management
-        options.add_argument("--disable-features=VizDisplayCompositor")
-        options.add_argument("--user-agent=Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36")
+            if headless:
+                options.add_argument("--headless=new")
 
-        # Find Chrome/Chromium binary
-        if shutil.which("chromium-browser"):
-            options.binary_location = "/snap/bin/chromium"
-            logger.info("Using Chromium from /snap/bin/chromium")
-        elif shutil.which("chromium"):
-            options.binary_location = "/usr/bin/chromium"
-            logger.info("Using Chromium from /usr/bin/chromium")
-        else:
-            logger.info("Using default Chrome binary")
+            options.add_argument("--no-sandbox")
+            options.add_argument("--disable-dev-shm-usage")
+            options.add_argument("--window-size=1920,1080")
+            options.add_argument("--disable-blink-features=AutomationControlled")
+            options.add_argument("--disable-software-rasterizer")
+            options.add_argument("--disable-extensions")
+            options.add_argument(f"--user-data-dir={user_data_dir}")
+            options.add_argument("--disable-setuid-sandbox")
+            options.add_argument("--disable-gpu")
+            options.add_argument("--single-process")  # Help with resource management
+            options.add_argument("--disable-features=VizDisplayCompositor")
+            options.add_argument(
+                "--user-agent=Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"
+            )
 
-        driver = webdriver.Chrome(options=options)
-        # Store the user_data_dir in driver object for cleanup
-        driver.user_data_dir = user_data_dir
-        logger.info("✅ Chrome driver initialized successfully")
-        return driver
-    except Exception as e:
-        logger.error(f"❌ Failed to initialize Chrome driver: {e}")
-        # Clean up the directory if driver creation failed
-        if 'user_data_dir' in locals() and os.path.exists(user_data_dir):
+            # Find Chrome/Chromium binary
+            if shutil.which("chromium-browser"):
+                options.binary_location = "/snap/bin/chromium"
+                logger.info("Using Chromium from /snap/bin/chromium")
+            elif shutil.which("chromium"):
+                options.binary_location = "/usr/bin/chromium"
+                logger.info("Using Chromium from /usr/bin/chromium")
+            else:
+                logger.info("Using default Chrome binary")
+
+            driver = webdriver.Chrome(options=options)
+            driver.user_data_dir = user_data_dir  # Store for cleanup
+            logger.info("✅ Chrome driver initialized successfully")
+            return driver
+        except Exception as e:
+            last_exception = e
+            message = str(e).lower()
             shutil.rmtree(user_data_dir, ignore_errors=True)
-        raise
+
+            if "user data directory is already in use" in message and attempt < max_attempts:
+                logger.warning(
+                    f"Chrome reported profile directory in use (attempt {attempt}/{max_attempts}). Retrying..."
+                )
+                time.sleep(1)
+                continue
+
+            logger.error(f"❌ Failed to initialize Chrome driver: {e}")
+            break
+
+    if last_exception:
+        raise last_exception
 
 
 def login_and_save_cookies(driver, username, password):
