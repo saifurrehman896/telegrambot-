@@ -47,9 +47,10 @@ try:
 except ImportError:
     ChromeDriverManager = None
 
-# ---------------- GLOBAL VARS ----------------
-global_driver = None
-global_driver_lock = threading.Lock()
+# ---------------- SELENIUM CACHE ----------------
+_chromedriver_lock = threading.Lock()
+_cached_chromedriver_path = None
+_cookie_lock = threading.Lock()
 
 
 # ---------------- CONFIG ----------------
@@ -173,10 +174,16 @@ def _resolve_chromedriver_service():
     # fallback (generic webdriver-manager, no ChromeType needed)
     if ChromeDriverManager:
         print("🔍 [DEBUG] Using webdriver-manager to download ChromeDriver...")
-        driver_path = ChromeDriverManager().install()
-        print(f"✅ [DEBUG] Downloaded ChromeDriver to {driver_path}")
-        logger.info(f"Downloaded ChromeDriver to {driver_path}")
-        return ChromeService(executable_path=driver_path)
+        with _chromedriver_lock:
+            global _cached_chromedriver_path
+            if not _cached_chromedriver_path:
+                _cached_chromedriver_path = ChromeDriverManager().install()
+                print(f"✅ [DEBUG] Downloaded ChromeDriver to {_cached_chromedriver_path}")
+                logger.info(f"Downloaded ChromeDriver to {_cached_chromedriver_path}")
+            else:
+                print(f"♻️ [DEBUG] Reusing cached ChromeDriver at {_cached_chromedriver_path}")
+                logger.debug(f"Reusing cached ChromeDriver at {_cached_chromedriver_path}")
+            return ChromeService(executable_path=_cached_chromedriver_path)
 
     print("❌ [DEBUG] No ChromeDriver available")
     raise RuntimeError("No ChromeDriver available")
@@ -193,8 +200,6 @@ def _log_browser_versions():
     except Exception as e:
         print(f"⚠️ [DEBUG] Could not fetch version info: {e}")
         logger.warning(f"Could not fetch version info: {e}")
-
-import tempfile
 
 def _get_chrome_driver(headless=True):
     """Initialize Chrome/Chromium WebDriver with appropriate options."""
@@ -264,64 +269,49 @@ def get_driver(headless=True):
     print(f"🔍 [DEBUG] get_driver() called with headless={headless}")
     return _get_chrome_driver(headless=headless)
 
-
-def get_or_create_driver(headless=True):
-    """Get existing driver or create new one with initial tab"""
-    global global_driver
-    
-    with global_driver_lock:
-        if global_driver is None:
-            print("🌐 [DEBUG] Creating new global Chrome driver...")
-            global_driver = _get_chrome_driver(headless=headless)
-            # Load cookies in first tab
-            if not load_cookies(global_driver):
-                login_and_save_cookies(global_driver, X_LOGIN_USER, X_LOGIN_PASS)
-        return global_driver
-
-def create_new_tab():
-    """Create and switch to new tab"""
-    driver = get_or_create_driver()
-    print("📑 [DEBUG] Creating new browser tab...")
-    driver.execute_script("window.open('');")
-    driver.switch_to.window(driver.window_handles[-1])
-    return driver
-
 def verify_task_worker(username, task_url, login_user, login_pass, headless=True):
-    """Run verification in new browser tab"""
+    """Run verification for a single user/task pair inside an isolated Selenium session."""
     driver = None
     try:
-        # Get driver and create new tab
-        driver = create_new_tab()
-        
-        print(f"🔍 [DEBUG] Starting verification for @{username} in new tab")
-        # Run verifications in this tab using the existing driver
+        print(f"🌐 [DEBUG] Creating dedicated driver for @{username} verification...")
+        driver = get_driver(headless=headless)
+        print("✅ [DEBUG] Dedicated driver ready, ensuring session authentication...")
+        ensure_driver_session(driver, login_user, login_pass)
+
+        print(f"🔍 [DEBUG] Starting verification pipeline for @{username}")
         parent_link = scrape_replies(
-            username, "$Broke", login_user, login_pass, 
+            username,
+            "$Broke",
+            login_user,
+            login_pass,
+            headless=headless,
             existing_driver=driver
         )
-        
+
         retweeted = check_retweet(
-            username, task_url, login_user, login_pass,
+            username,
+            task_url,
+            login_user,
+            login_pass,
+            headless=headless,
             existing_driver=driver
         )
-        
-        # Close this tab when done
-        print("🗑️ [DEBUG] Closing verification tab")
-        driver.close()
-        driver.switch_to.window(driver.window_handles[0])
-        
+
+        print("✅ [DEBUG] Verification pipeline finished")
         return parent_link, retweeted
-        
+
     except Exception as e:
         logger.error(f"verify_task_worker error: {e}", exc_info=True)
-        # Try to clean up the tab on error
+        return None, False
+    finally:
         if driver:
             try:
-                driver.close()
-                driver.switch_to.window(driver.window_handles[0])
-            except:
-                pass
-        return None, False
+                print("🧹 [DEBUG] Disposing dedicated driver...")
+                driver.quit()
+                print("✅ [DEBUG] Dedicated driver disposed")
+            except Exception as clean_err:
+                print(f"⚠️ [DEBUG] Error during driver cleanup: {clean_err}")
+                logger.warning(f"Error during driver cleanup: {clean_err}")
 
 def login_and_save_cookies(driver, username, password):
     """Login to X (Twitter) and save cookies for future sessions"""
@@ -404,14 +394,34 @@ def load_cookies(driver):
         return False
 
 
+def ensure_driver_session(driver, login_user, login_pass):
+    """Ensure Selenium driver has an authenticated X session available."""
+    print("🍪 [DEBUG] Ensuring driver session has cookies...")
+    if load_cookies(driver):
+        print("✅ [DEBUG] Driver session already authenticated via cookies")
+        return
+
+    print("⚠️ [DEBUG] Cookies not found; attempting authenticated login...")
+    with _cookie_lock:
+        # Another thread may have created cookies while we waited.
+        if load_cookies(driver):
+            print("✅ [DEBUG] Cookies became available during wait")
+            return
+
+        print("🔐 [DEBUG] Performing login to obtain fresh cookies...")
+        logger.info("Cookies not found; logging in to persist session")
+        login_and_save_cookies(driver, login_user, login_pass)
+
+
 def scrape_replies(username, keyword="$Broke", login_user=None, login_pass=None, headless=True, existing_driver=None):
     """Scrape user's replies to find keyword and return parent tweet link"""
     driver = existing_driver
+    owns_driver = False
     try:
         if not driver:
             driver = get_driver(headless=headless)
-            if not load_cookies(driver):
-                login_and_save_cookies(driver, login_user, login_pass)
+            ensure_driver_session(driver, login_user, login_pass)
+            owns_driver = True
 
         print("=" * 80)
         print(f"🔍 [DEBUG] STARTING SCRAPE_REPLIES")
@@ -421,18 +431,6 @@ def scrape_replies(username, keyword="$Broke", login_user=None, login_pass=None,
         print("=" * 80)
         
         logger.info(f"Scraping replies for @{username} looking for '{keyword}'...")
-        
-        print("🚀 [DEBUG] Initializing Chrome driver...")
-        driver = get_driver(headless=headless)
-        print("✅ [DEBUG] Chrome driver initialized")
-
-        print("🍪 [DEBUG] Attempting to load cookies...")
-        if not load_cookies(driver):
-            print("⚠️ [DEBUG] No cookies found, performing login...")
-            logger.info("No cookies found, performing login...")
-            login_and_save_cookies(driver, login_user, login_pass)
-        else:
-            print("✅ [DEBUG] Cookies loaded successfully")
 
         url = f"https://x.com/{username}/with_replies"
         print(f"🌐 [DEBUG] Navigating to: {url}")
@@ -506,7 +504,7 @@ def scrape_replies(username, keyword="$Broke", login_user=None, login_pass=None,
         logger.error(f"❌ Error scraping replies: {e}")
         return None
     finally:
-        if not existing_driver and driver:
+        if owns_driver and driver:
             try:
                 print("🧹 [DEBUG] Closing driver...")
                 driver.quit()
@@ -519,12 +517,13 @@ def scrape_replies(username, keyword="$Broke", login_user=None, login_pass=None,
 
 def check_retweet(username, task_url, login_user=None, login_pass=None, headless=True, existing_driver=None):
     """Check if user has retweeted the specified tweet"""
-    driver = None
+    driver = existing_driver
+    owns_driver = False
     try:
-        if not existing_driver:
+        if not driver:
             driver = get_driver(headless=headless)
-            if not load_cookies(driver):
-                login_and_save_cookies(driver, login_user, login_pass)
+            ensure_driver_session(driver, login_user, login_pass)
+            owns_driver = True
             
         print("=" * 80)
         print(f"🔍 [DEBUG] STARTING CHECK_RETWEET")
@@ -534,18 +533,6 @@ def check_retweet(username, task_url, login_user=None, login_pass=None, headless
         print("=" * 80)
         
         logger.info(f"Checking if @{username} retweeted: {task_url}")
-        
-        print("🚀 [DEBUG] Initializing Chrome driver...")
-        driver = get_driver(headless=headless)
-        print("✅ [DEBUG] Chrome driver initialized")
-
-        print("🍪 [DEBUG] Attempting to load cookies...")
-        if not load_cookies(driver):
-            print("⚠️ [DEBUG] No cookies found, performing login...")
-            logger.info("No cookies found, performing login...")
-            login_and_save_cookies(driver, login_user, login_pass)
-        else:
-            print("✅ [DEBUG] Cookies loaded successfully")
 
         url = f"https://x.com/{username}"
         print(f"🌐 [DEBUG] Navigating to: {url}")
@@ -584,7 +571,7 @@ def check_retweet(username, task_url, login_user=None, login_pass=None, headless
         logger.error(f"❌ Error checking retweet: {e}")
         return False
     finally:
-         if not existing_driver and driver:
+        if owns_driver and driver:
             try:
                 print("🧹 [DEBUG] Closing driver...")
                 driver.quit()
