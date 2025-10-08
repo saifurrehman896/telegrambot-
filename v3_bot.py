@@ -8,6 +8,7 @@ import tempfile
 
 import requests
 from pymongo import MongoClient
+from spl_payouts import BrokePayoutService
 from telegram import (
     Update, 
     InlineKeyboardButton, 
@@ -41,6 +42,11 @@ from selenium.webdriver.chrome.service import Service as ChromeService
 from selenium.webdriver.support.ui import WebDriverWait
 from selenium.webdriver.support import expected_conditions as EC
 
+try:
+    from solana.publickey import PublicKey
+except ImportError:
+    PublicKey = None
+
 
 try:
     from webdriver_manager.chrome import ChromeDriverManager
@@ -56,6 +62,7 @@ _cookie_lock = threading.Lock()
 # ---------------- CONFIG ----------------
 COOKIE_FILE = "twitter_cookies.pkl"
 SUPPORT_ID = "@BrokeSupport"  # 🆕 your support contact username (update this)
+BASE58_ALPHABET = set("123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz")
 
 
 
@@ -86,6 +93,9 @@ PROXY_URL = os.getenv("PROXY_URL")  # Optional proxy support
 CHROME_BINARY = os.getenv("CHROME_BINARY")
 CHROME_DRIVER_PATH = os.getenv("CHROME_DRIVER_PATH")
 CHROME_MAX_ATTEMPTS = int(os.getenv("CHROME_MAX_ATTEMPTS", "3"))
+SOLANA_RPC_URL = os.getenv("SOLANA_RPC_URL")
+BROKE_TOKEN_MINT = os.getenv("BROKE_TOKEN_MINT")
+BROKE_TOKEN_DECIMALS = int(os.getenv("BROKE_TOKEN_DECIMALS", "9"))
 
 # Validate critical environment variables
 if not TELEGRAM_TOKEN:
@@ -99,6 +109,26 @@ if not X_LOGIN_USER or not X_LOGIN_PASS:
     raise ValueError("X_LOGIN_USER and X_LOGIN_PASS are required")
 
 logger.info(f"Environment loaded. Admins: {ADMINS}")
+
+# ---------------- SPL PAYOUT SERVICE ----------------
+broke_payout_service = BrokePayoutService(
+    SOLANA_RPC_URL,
+    ADMIN_PRIVATE_KEY,
+    BROKE_TOKEN_MINT,
+    BROKE_TOKEN_DECIMALS
+)
+if broke_payout_service.enabled():
+    logger.info(
+        "SPL payouts enabled (RPC=%s, mint=%s, decimals=%s)",
+        SOLANA_RPC_URL,
+        BROKE_TOKEN_MINT,
+        BROKE_TOKEN_DECIMALS,
+    )
+else:
+    logger.warning(
+        "SPL payout service disabled. Check SOLANA_RPC_URL, BROKE_TOKEN_MINT, "
+        "BROKE_TOKEN_DECIMALS, and ADMIN_PRIVATE_KEY configuration."
+    )
 
 # ---------------- MONGO DB ----------------
 try:
@@ -136,6 +166,26 @@ def get_next_task_id():
         print(f"❌ [DEBUG] Error getting next task ID: {e}")
         logger.error(f"Error getting next task ID: {e}")
         raise
+
+
+def is_valid_solana_wallet(address: str) -> bool:
+    """Validate Solana wallet format using PublicKey when available."""
+    if not address:
+        return False
+
+    candidate = address.strip()
+    if not candidate:
+        return False
+
+    if PublicKey:
+        try:
+            PublicKey(candidate)
+            return True
+        except Exception:
+            return False
+
+    # Fallback to simple Base58 heuristic if solana libs unavailable
+    return 32 <= len(candidate) <= 44 and all(ch in BASE58_ALPHABET for ch in candidate)
 
 
 def _resolve_chrome_binary():
@@ -705,9 +755,12 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
                     f"✅ X username registered as @{username}\nYou can now start doing tasks!",
                     reply_markup=keyboard
                 )
+                await update.message.reply_text(
+                    "💼 To receive Broke token rewards, share your Solana wallet with /wallet <address>."
+                )
             else:
                 await update.message.reply_text(
-                    f"✅ Registered X username: @{x_username}\nYou can now start doing tasks!"
+                    "❌ That does not look like a valid X username. Please send it without the @ symbol."
                 )
     except Exception as e:
         print(f"❌ [DEBUG] Error handling message: {e}")
@@ -737,6 +790,76 @@ async def balance(update: Update, context: ContextTypes.DEFAULT_TYPE):
     except Exception as e:
         print(f"❌ [DEBUG] Error in balance command: {e}")
         logger.error(f"Error in balance command: {e}", exc_info=True)
+        await update.message.reply_text("❌ An error occurred. Please try again later.")
+
+
+async def wallet(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Handle /wallet command for managing payout addresses."""
+    try:
+        telegram_id = update.message.from_user.id
+        print(f"📱 [DEBUG] /wallet command from user {telegram_id}")
+        logger.info(f"/wallet command from user {telegram_id}")
+
+        user = users_col.find_one({"telegram_id": telegram_id})
+        if not user:
+            print(f"⚠️ [DEBUG] Unregistered user {telegram_id} attempted to set wallet")
+            logger.warning(f"Unregistered user {telegram_id} attempted to set wallet")
+            await update.message.reply_text("❌ You are not registered. Use /start first.")
+            return
+
+        args = context.args if context.args else []
+        if not args:
+            wallet_address = user.get("wallet_address")
+            if wallet_address:
+                status_lines = [
+                    "💼 Your current payout wallet address:",
+                    wallet_address,
+                    "",
+                    "Use /wallet <address> to update it."
+                ]
+                if broke_payout_service.enabled():
+                    status_lines.append("✅ SPL payouts are enabled for this bot.")
+                else:
+                    status_lines.append("⚠️ SPL payouts are currently disabled. Contact support if this persists.")
+                message = "\n".join(status_lines)
+            else:
+                message = (
+                    "💼 You have not set a payout wallet yet.\n"
+                    "Send /wallet <your_solana_address> to receive token rewards."
+                )
+            await update.message.reply_text(message)
+            return
+
+        new_wallet = args[0].strip()
+        if not is_valid_solana_wallet(new_wallet):
+            print(f"⚠️ [DEBUG] Invalid wallet address provided by user {telegram_id}: {new_wallet}")
+            logger.warning(f"Invalid wallet address provided by user {telegram_id}")
+            await update.message.reply_text(
+                "❌ That does not look like a valid Solana wallet address.\n"
+                "Please double-check and send /wallet <address> again."
+            )
+            return
+
+        users_col.update_one(
+            {"telegram_id": telegram_id},
+            {
+                "$set": {
+                    "wallet_address": new_wallet,
+                    "wallet_updated_at": time.time()
+                }
+            }
+        )
+        print(f"✅ [DEBUG] Wallet address updated for user {telegram_id}: {new_wallet}")
+        logger.info(f"Updated payout wallet for user {telegram_id}")
+
+        await update.message.reply_text(
+            "✅ Wallet saved!\n"
+            "Future Broke payouts will be sent to:\n"
+            f"{new_wallet}"
+        )
+    except Exception as e:
+        print(f"❌ [DEBUG] Error in wallet command: {e}")
+        logger.error(f"Error in wallet command: {e}", exc_info=True)
         await update.message.reply_text("❌ An error occurred. Please try again later.")
 
 
@@ -949,18 +1072,96 @@ async def button(update: Update, context: ContextTypes.DEFAULT_TYPE):
                     )
                     print(f"✅ [DEBUG] Claim recorded")
 
-                    # Add reward to balance
+                    # Attempt SPL payout if wallet is available
+                    wallet_address = user.get("wallet_address")
+                    payout_success = False
+                    payout_error = None
+                    payout_signature = None
+
+                    if wallet_address:
+                        print(f"💸 [DEBUG] Attempting SPL payout to {wallet_address} for user {telegram_id}...")
+                        if broke_payout_service.enabled():
+                            payout_func = partial(
+                                broke_payout_service.payout,
+                                wallet_address,
+                                reward
+                            )
+                            payout_success, payout_error, payout_signature = await loop.run_in_executor(
+                                None,
+                                payout_func
+                            )
+                        else:
+                            payout_error = "Payout service is not enabled."
+                            print(f"⚠️ [DEBUG] Payout service disabled for user {telegram_id}")
+                    else:
+                        payout_error = "Wallet address not set."
+                        print(f"⚠️ [DEBUG] No wallet on file for user {telegram_id}")
+
+                    if wallet_address and not payout_success and not payout_error:
+                        payout_error = "Unknown payout error."
+
+                    now_ts = time.time()
+                    payout_entry = {
+                        "task_id": task_id,
+                        "amount": reward,
+                        "timestamp": now_ts,
+                        "status": "sent" if payout_success else "pending",
+                    }
+                    if wallet_address:
+                        payout_entry["wallet"] = wallet_address
+                    if payout_signature:
+                        payout_entry["tx_signature"] = payout_signature
+                    if payout_error:
+                        payout_entry["error"] = payout_error
+
+                    # Add reward to balance and record payout attempt
                     print(f"💰 [DEBUG] Adding {reward} coins to user {telegram_id} balance...")
                     users_col.update_one(
                         {"telegram_id": telegram_id},
-                        {"$inc": {"balance": reward}}
+                        {
+                            "$inc": {"balance": reward},
+                            "$set": {"updated_at": now_ts},
+                            "$push": {"payouts": payout_entry}
+                        }
                     )
                     print(f"✅ [DEBUG] Balance updated: +{reward} coins")
                     logger.info(f"Added {reward} coins to user {telegram_id}")
 
-                    await query.message.reply_text(
-                        f"🎉 Verified successfully!\n💰 {reward} Broke Coins added to your balance."
-                    )
+                    if wallet_address:
+                        if payout_success:
+                            logger.info(
+                                "✅ SPL payout sent for user %s (wallet=%s, task=%s, amount=%s, signature=%s)",
+                                telegram_id,
+                                wallet_address,
+                                task_id,
+                                reward,
+                                payout_signature,
+                            )
+                        else:
+                            logger.warning(
+                                "⚠️ SPL payout pending for user %s (task=%s): %s",
+                                telegram_id,
+                                task_id,
+                                payout_error,
+                            )
+
+                    message_lines = [
+                        "🎉 Verified successfully!",
+                        f"💰 {reward} Broke Coins added to your balance."
+                    ]
+
+                    if wallet_address:
+                        if payout_success and payout_signature:
+                            message_lines.append("🚀 SPL payout sent!")
+                            message_lines.append(f"🔗 Transaction signature: {payout_signature}")
+                        elif payout_success:
+                            message_lines.append("🚀 SPL payout sent! (Awaiting signature confirmation)")
+                        else:
+                            message_lines.append(f"⚠️ Reward payout pending: {payout_error}")
+                    else:
+                        message_lines.append("⚠️ Set your Solana wallet with /wallet <address> to receive payouts.")
+
+                    await query.message.reply_text("\n".join(message_lines))
                 else:
                     print(f"❌ [DEBUG] Verification FAILED for user {telegram_id} on task #{task_id}")
                     print(f"❌ [DEBUG] Reason: parent_link={bool(parent_link)}, task_url_match={task_url in parent_link if parent_link else False}, retweeted={retweeted}")
@@ -1038,6 +1239,8 @@ def main():
         app.add_handler(CommandHandler("register", register))
         print("  📝 [DEBUG] Registering /balance handler...")
         app.add_handler(CommandHandler("balance", balance))
+        print("  📝 [DEBUG] Registering /wallet handler...")
+        app.add_handler(CommandHandler("wallet", wallet))
         print("  📝 [DEBUG] Registering /support handler...")
         app.add_handler(CommandHandler("support", support))
         print("  📝 [DEBUG] Registering /add_task handler...")

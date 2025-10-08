@@ -6,3 +6,4 @@ requests
 chromedriver-binary
 webdriver-manager
 psutil
+solana
