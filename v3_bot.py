@@ -119,6 +119,7 @@ except Exception as e:
 
 SELENIUM_WORKERS = int(os.getenv("SELENIUM_WORKERS", "3"))
 EXECUTOR = ThreadPoolExecutor(max_workers=SELENIUM_WORKERS)
+logger.info(f"Configured Selenium worker pool size: {SELENIUM_WORKERS}")
 
 
 # ---------------- HELPERS ----------------
@@ -996,7 +997,7 @@ def main():
         logger.info("Building application...")
 
         # Build app with increased timeouts and optional proxy
-        builder = ApplicationBuilder().token(TELEGRAM_TOKEN)
+        builder = ApplicationBuilder().token(TELEGRAM_TOKEN).concurrent_updates(True)
 
         # Add proxy if configured
         if PROXY_URL:
