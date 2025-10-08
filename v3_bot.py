@@ -7,7 +7,7 @@ import subprocess
 import tempfile
 
 import requests
-from pymongo import MongoClient
+from pymongo import MongoClient, ReturnDocument
 from spl_payouts import BrokePayoutService
 from telegram import (
     Update, 
@@ -24,6 +24,7 @@ from telegram.ext import (
     ContextTypes,
     filters
 )
+from telegram.error import TelegramError
 
 import asyncio
 from concurrent.futures import ThreadPoolExecutor
@@ -186,6 +187,38 @@ def is_valid_solana_wallet(address: str) -> bool:
 
     # Fallback to simple Base58 heuristic if solana libs unavailable
     return 32 <= len(candidate) <= 44 and all(ch in BASE58_ALPHABET for ch in candidate)
+
+
+async def safe_reply(message, text: str, **kwargs):
+    """Send a Telegram reply safely, logging network errors."""
+    try:
+        await message.reply_text(text, **kwargs)
+    except TelegramError as te:
+        logger.error(f"Failed to send Telegram message: {te}", exc_info=True)
+
+
+def update_wallet_record(telegram_id: int, wallet_address: str):
+    """Persist wallet address for the given user and return updated document."""
+    now_ts = time.time()
+    updated_user = users_col.find_one_and_update(
+        {"telegram_id": telegram_id},
+        {
+            "$set": {
+                "wallet_address": wallet_address,
+                "wallet_updated_at": now_ts
+            }
+        },
+        return_document=ReturnDocument.AFTER
+    )
+    if updated_user:
+        logger.info(
+            "Updated wallet address for user %s: %s",
+            telegram_id,
+            wallet_address
+        )
+    else:
+        logger.warning("Failed to update wallet address for user %s", telegram_id)
+    return updated_user
 
 
 def _resolve_chrome_binary():
@@ -705,26 +738,49 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
         # If registered user pressed one of the reply-keyboard buttons, handle it
         if user:
-            t = text.strip().lower()
-            if t == "check balance":
+            cleaned_text = text.strip()
+            lowered = cleaned_text.lower()
+
+            if lowered == "check balance":
                 # call existing balance handler
                 await balance(update, context)
                 return
-            if t == "contact support":
+            if lowered == "set wallet":
+                await safe_reply(
+                    update.message,
+                    "Send your Solana wallet using /wallet <address> or paste the address directly."
+                )
+                return
+            if lowered == "contact support":
                 # call existing support handler
                 await support(update, context)
+                return
+            if is_valid_solana_wallet(cleaned_text):
+                updated_user = update_wallet_record(telegram_id, cleaned_text)
+                if updated_user:
+                    await safe_reply(
+                        update.message,
+                        "✅ Wallet saved!\nFuture Broke payouts will be sent to:\n"
+                        f"{cleaned_text}"
+                    )
+                else:
+                    await safe_reply(
+                        update.message,
+                        "❌ Could not save your wallet right now. Please try again or use /wallet <address>."
+                    )
                 return
 
             # Ensure registered users see the quick-reply keyboard
             # (don't show for commands like /start or /register)
             if not text.startswith("/"):
                 keyboard = ReplyKeyboardMarkup(
-                    [["Check balance", "Contact support"]],
+                    [["Check balance", "Set wallet", "Contact support"]],
                     resize_keyboard=True,
                     one_time_keyboard=False
                 )
-                await update.message.reply_text(
-                    "Select an option below:",
+                await safe_reply(
+                    update.message,
+                    "Select an action below, or send /wallet <address> to update your payout wallet.",
                     reply_markup=keyboard
                 )
                 return
@@ -744,9 +800,9 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
                     "registered_at": time.time()
                 })
 
-                # New: reply keyboard with Check balance and Contact support buttons
+                # New: reply keyboard with quick actions
                 keyboard = ReplyKeyboardMarkup(
-                    [["Check balance", "Contact support"]],
+                    [["Check balance", "Set wallet", "Contact support"]],
                     resize_keyboard=True,
                     one_time_keyboard=False
                 )
@@ -827,36 +883,35 @@ async def wallet(update: Update, context: ContextTypes.DEFAULT_TYPE):
                     "💼 You have not set a payout wallet yet.\n"
                     "Send /wallet <your_solana_address> to receive token rewards."
                 )
-            await update.message.reply_text(message)
+            await safe_reply(update.message, message)
             return
 
         new_wallet = args[0].strip()
         if not is_valid_solana_wallet(new_wallet):
             print(f"⚠️ [DEBUG] Invalid wallet address provided by user {telegram_id}: {new_wallet}")
             logger.warning(f"Invalid wallet address provided by user {telegram_id}")
-            await update.message.reply_text(
+            await safe_reply(
+                update.message,
                 "❌ That does not look like a valid Solana wallet address.\n"
                 "Please double-check and send /wallet <address> again."
             )
             return
 
-        users_col.update_one(
-            {"telegram_id": telegram_id},
-            {
-                "$set": {
-                    "wallet_address": new_wallet,
-                    "wallet_updated_at": time.time()
-                }
-            }
-        )
-        print(f"✅ [DEBUG] Wallet address updated for user {telegram_id}: {new_wallet}")
-        logger.info(f"Updated payout wallet for user {telegram_id}")
-
-        await update.message.reply_text(
-            "✅ Wallet saved!\n"
-            "Future Broke payouts will be sent to:\n"
-            f"{new_wallet}"
-        )
+        updated_user = update_wallet_record(telegram_id, new_wallet)
+        if updated_user:
+            print(f"✅ [DEBUG] Wallet address updated for user {telegram_id}: {new_wallet}")
+            await safe_reply(
+                update.message,
+                "✅ Wallet saved!\n"
+                "Future Broke payouts will be sent to:\n"
+                f"{new_wallet}"
+            )
+        else:
+            print(f"❌ [DEBUG] Failed to update wallet for user {telegram_id}")
+            await safe_reply(
+                update.message,
+                "❌ Could not save your wallet right now. Please try again shortly."
+            )
     except Exception as e:
         print(f"❌ [DEBUG] Error in wallet command: {e}")
         logger.error(f"Error in wallet command: {e}", exc_info=True)
@@ -997,7 +1052,7 @@ async def button(update: Update, context: ContextTypes.DEFAULT_TYPE):
             if not user:
                 print(f"⚠️ [DEBUG] Unregistered user {telegram_id} tried to verify task")
                 logger.warning(f"Unregistered user {telegram_id} tried to verify task")
-                await query.message.reply_text("❌ You are not registered. Use /start first.")
+                await safe_reply(query.message, "❌ You are not registered. Use /start first.")
                 return
 
             username = user.get("x_username")
@@ -1006,7 +1061,7 @@ async def button(update: Update, context: ContextTypes.DEFAULT_TYPE):
             if not username:
                 print(f"⚠️ [DEBUG] User {telegram_id} has no X username")
                 logger.warning(f"User {telegram_id} has no X username")
-                await query.message.reply_text("❌ Please register your X username first using /start.")
+                await safe_reply(query.message, "❌ Please register your X username first using /start.")
                 return
 
             # Check if already claimed
@@ -1015,11 +1070,14 @@ async def button(update: Update, context: ContextTypes.DEFAULT_TYPE):
             if claim and telegram_id in claim.get("telegram_ids", []):
                 print(f"⚠️ [DEBUG] User {telegram_id} already claimed task #{task_id}")
                 logger.info(f"User {telegram_id} already claimed task #{task_id}")
-                await query.message.reply_text("❌ You have already claimed this task.")
+                await safe_reply(query.message, "❌ You have already claimed this task.")
                 return
 
             # Send immediate "please wait" message to user
-            await query.message.reply_text("⏳ Please wait, verifying your task... This may take up to 1 minute.")
+            await safe_reply(
+                query.message,
+                "⏳ Please wait, verifying your task... This may take up to 1 minute."
+            )
             print(f"⏳ [DEBUG] Starting verification process...")
 
             print(f"🔍 [DEBUG] Looking up task #{task_id} in database...")
@@ -1027,7 +1085,7 @@ async def button(update: Update, context: ContextTypes.DEFAULT_TYPE):
             if not task:
                 print(f"❌ [DEBUG] Task #{task_id} not found in database")
                 logger.error(f"Task #{task_id} not found in database")
-                await query.message.reply_text("❌ Task not found.")
+                await safe_reply(query.message, "❌ Task not found.")
                 return
 
             task_url = task["url"]
@@ -1161,12 +1219,13 @@ async def button(update: Update, context: ContextTypes.DEFAULT_TYPE):
                     else:
                         message_lines.append("⚠️ Set your Solana wallet with /wallet <address> to receive payouts.")
 
-                    await query.message.reply_text("\n".join(message_lines))
+                    await safe_reply(query.message, "\n".join(message_lines))
                 else:
                     print(f"❌ [DEBUG] Verification FAILED for user {telegram_id} on task #{task_id}")
                     print(f"❌ [DEBUG] Reason: parent_link={bool(parent_link)}, task_url_match={task_url in parent_link if parent_link else False}, retweeted={retweeted}")
                     logger.warning(f"❌ Verification failed for user {telegram_id} on task #{task_id}")
-                    await query.message.reply_text(
+                    await safe_reply(
+                        query.message,
                         "❌ Verification failed.\nMake sure you:\n"
                         "1. Commented '$Broke' on the post\n"
                         "2. Retweeted the post\n\n"
@@ -1175,12 +1234,18 @@ async def button(update: Update, context: ContextTypes.DEFAULT_TYPE):
             except Exception as e:
                 print(f"❌ [DEBUG] Verification error for user {telegram_id}: {e}")
                 logger.error(f"Verification error for user {telegram_id}: {e}", exc_info=True)
-                await query.message.reply_text(f"❌ Verification error: {str(e)[:100]}")
+                err_text = str(e)[:100] if str(e) else "Unexpected error."
+                await safe_reply(
+                    query.message,
+                    "❌ Verification error.\n"
+                    "This usually happens due to a network issue. Please try again in a moment."
+                )
+                logger.debug(f"Verification error details: {err_text}")
 
     except Exception as e:
         print(f"❌ [DEBUG] Error in button handler: {e}")
         logger.error(f"Error in button handler: {e}", exc_info=True)
-        await query.message.reply_text("❌ An error occurred. Please try again later.")
+        await safe_reply(query.message, "❌ An error occurred. Please try again later.")
 
 
 # ---------------- MAIN ----------------
