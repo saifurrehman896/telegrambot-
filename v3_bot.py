@@ -1029,6 +1029,63 @@ async def add_task(update: Update, context: ContextTypes.DEFAULT_TYPE):
         logger.error(f"Error in add_task command: {e}", exc_info=True)
         await update.message.reply_text("❌ An error occurred. Please try again later.")
 
+# ---------------- List Users (Admin) ----------------
+
+async def list_users(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Admin command to list all registered users with balances and stats"""
+    try:
+        telegram_id = update.message.from_user.id
+        print(f"📊 [DEBUG] /users command from user {telegram_id}")
+        logger.info(f"/users command from user {telegram_id}")
+
+        # Only allow admins
+        if telegram_id not in ADMINS:
+            print(f"⚠️ [DEBUG] Unauthorized /users attempt by {telegram_id}")
+            await update.message.reply_text("❌ You are not authorized to use this command.")
+            return
+
+        users = list(users_col.find({}))
+        total_users = len(users)
+
+        if total_users == 0:
+            await update.message.reply_text("ℹ️ No registered users found.")
+            return
+
+        report_lines = [f"📊 **Registered Users Report**", f"👥 Total Users: {total_users}", ""]
+
+        for user in users:
+            uid = user.get("telegram_id")
+            uname = user.get("x_username", "—")
+            wallet = user.get("wallet_address", "Not set")
+            balance = user.get("balance", 0)
+
+            # Count tasks completed (based on claims)
+            tasks_done = claims_col.count_documents({"telegram_ids": uid})
+
+            report_lines.append(
+                f"🧍 @{uname}\n"
+                f"🆔 {uid}\n"
+                f"💰 Balance: {balance}\n"
+                f"✅ Tasks Done: {tasks_done}\n"
+                f"💼 Wallet: {wallet}\n"
+                f"{'-'*25}"
+            )
+
+        # If message too long for Telegram (limit ~4096 chars)
+        report_text = "\n".join(report_lines)
+        if len(report_text) > 4000:
+            file_name = f"user_report_{int(time.time())}.txt"
+            with open(file_name, "w", encoding="utf-8") as f:
+                f.write(report_text)
+            await update.message.reply_document(document=open(file_name, "rb"))
+            os.remove(file_name)
+        else:
+            await update.message.reply_text(report_text, parse_mode="Markdown")
+
+    except Exception as e:
+        print(f"❌ [DEBUG] Error in /users command: {e}")
+        logger.error(f"Error in /users command: {e}", exc_info=True)
+        await update.message.reply_text("❌ An error occurred while fetching users.")
 
 # ---------------- BUTTON HANDLER ----------------
 async def button(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -1310,6 +1367,9 @@ def main():
         app.add_handler(CommandHandler("support", support))
         print("  📝 [DEBUG] Registering /add_task handler...")
         app.add_handler(CommandHandler("add_task", add_task))
+        print("  📝 [DEBUG] Registering /users handler...")
+        app.add_handler(CommandHandler("users", list_users))
+
         print("  📝 [DEBUG] Registering text message handler...")
         app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_message))
         print("  📝 [DEBUG] Registering callback query handler...")
