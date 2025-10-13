@@ -17,8 +17,10 @@ from telegram import (
     InlineKeyboardMarkup, 
     ReplyKeyboardMarkup,
     KeyboardButton,
-    InputFile
+    InputFile,
+    Bot
 )
+from telegram.constants import ParseMode
 from telegram.ext import (
     ApplicationBuilder,
     CommandHandler,
@@ -160,6 +162,7 @@ EXECUTOR = ThreadPoolExecutor(max_workers=SELENIUM_WORKERS)
 logger.info(f"Configured Selenium worker pool size: {SELENIUM_WORKERS}")
 admin_pending_add = set()
 withdraw_pending = set()
+BOT_TOKEN = TELEGRAM_TOKEN  # Alias for consistency
 # ---------------- HELPERS ----------------
 
 def get_or_create_referral_code(telegram_id: int):
@@ -333,13 +336,29 @@ def _get_chrome_driver(headless=True):
     print(f"📁 [DEBUG] Temp profile created at: {temp_profile}")
     options.add_argument(f"--user-data-dir={temp_profile}")
 
-    # User agent spoof
+    # User agent spoof (more realistic)
     print("🔧 [DEBUG] Setting user agent...")
     options.add_argument(
         "--user-agent=Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
         "AppleWebKit/537.36 (KHTML, like Gecko) "
-        "Chrome/140.0.0.0 Safari/537.36"
+        "Chrome/119.0.0.0 Safari/537.36"
     )
+    
+    # Additional stealth options
+    options.add_argument("--disable-web-security")
+    options.add_argument("--disable-features=VizDisplayCompositor")
+    options.add_argument("--disable-extensions")
+    options.add_argument("--no-first-run")
+    options.add_argument("--disable-default-apps")
+    options.add_argument("--disable-infobars")
+    options.add_argument("--disable-dev-shm-usage")
+    options.add_argument("--disable-gpu")
+    options.add_argument("--remote-debugging-port=9222")
+    options.add_experimental_option("excludeSwitches", ["enable-automation"])
+    options.add_experimental_option('useAutomationExtension', False)
+    
+    # Set window size to avoid mobile version
+    options.add_argument("--window-size=1920,1080")
 
     # Binary path (Google Chrome stable first, fallback to env)
     print("🔧 [DEBUG] Setting Chrome binary path...")
@@ -687,14 +706,43 @@ def scrape_replies(username, keyword="$Broke", login_user=None, login_pass=None,
         print(f"🌐 [DEBUG] Navigating to: {url}")
         logger.debug(f"Navigating to {url}")
         driver.get(url)
-        print("⏳ [DEBUG] Waiting 5 seconds for page to load...")
-        time.sleep(5)
+        
+        # Try to load cookies if available
+        try:
+            import pickle
+            import os
+            cookie_file = "twitter_cookies.pkl"
+            if os.path.exists(cookie_file):
+                print("🍪 [DEBUG] Loading Twitter cookies...")
+                with open(cookie_file, 'rb') as f:
+                    cookies = pickle.load(f)
+                    for cookie in cookies:
+                        try:
+                            driver.add_cookie(cookie)
+                        except Exception as e:
+                            print(f"⚠️ [DEBUG] Failed to add cookie: {e}")
+                print("✅ [DEBUG] Cookies loaded, refreshing page...")
+                driver.refresh()
+        except Exception as e:
+            print(f"⚠️ [DEBUG] Cookie loading failed: {e}")
+        
+        print("⏳ [DEBUG] Waiting 20 seconds for page to load...")
+        import random
+        time.sleep(20)
         print("✅ [DEBUG] Page loaded")
 
         print("🔍 [DEBUG] Searching for tweets (CSS selector: 'article')...")
         tweets = driver.find_elements(By.CSS_SELECTOR, "article")
         print(f"✅ [DEBUG] Found {len(tweets)} tweets")
         logger.debug(f"Found {len(tweets)} tweets")
+        
+        # If no tweets found, try refreshing once
+        if len(tweets) == 0:
+            print("⚠️ [DEBUG] No tweets found, refreshing page...")
+            driver.refresh()
+            time.sleep(random.uniform(3, 5))
+            tweets = driver.find_elements(By.CSS_SELECTOR, "article")
+            print(f"🔄 [DEBUG] After refresh: Found {len(tweets)} tweets")
         parent_link = None
 
         for idx, t in enumerate(tweets):
@@ -789,14 +837,43 @@ def check_retweet(username, task_url, login_user=None, login_pass=None, headless
         print(f"🌐 [DEBUG] Navigating to: {url}")
         logger.debug(f"Navigating to {url}")
         driver.get(url)
-        print("⏳ [DEBUG] Waiting 5 seconds for page to load...")
-        time.sleep(5)
+        
+        # Try to load cookies if available
+        try:
+            import pickle
+            import os
+            cookie_file = "twitter_cookies.pkl"
+            if os.path.exists(cookie_file):
+                print("🍪 [DEBUG] Loading Twitter cookies...")
+                with open(cookie_file, 'rb') as f:
+                    cookies = pickle.load(f)
+                    for cookie in cookies:
+                        try:
+                            driver.add_cookie(cookie)
+                        except Exception as e:
+                            print(f"⚠️ [DEBUG] Failed to add cookie: {e}")
+                print("✅ [DEBUG] Cookies loaded, refreshing page...")
+                driver.refresh()
+        except Exception as e:
+            print(f"⚠️ [DEBUG] Cookie loading failed: {e}")
+        
+        print("⏳ [DEBUG] Waiting 5-8 seconds for page to load...")
+        import random
+        time.sleep(random.uniform(5, 8))
         print("✅ [DEBUG] Page loaded")
 
         print("🔍 [DEBUG] Searching for posts (CSS selector: article a[href*='/status/'])...")
         posts = driver.find_elements(By.CSS_SELECTOR, "article a[href*='/status/']")
         print(f"✅ [DEBUG] Found {len(posts)} posts")
         logger.debug(f"Found {len(posts)} posts")
+        
+        # If no posts found, try refreshing once
+        if len(posts) == 0:
+            print("⚠️ [DEBUG] No posts found, refreshing page...")
+            driver.refresh()
+            time.sleep(random.uniform(3, 5))
+            posts = driver.find_elements(By.CSS_SELECTOR, "article a[href*='/status/']")
+            print(f"🔄 [DEBUG] After refresh: Found {len(posts)} posts")
 
         print(f"🔍 [DEBUG] Checking if task_url is in any post...")
         retweeted = False
@@ -1363,12 +1440,15 @@ async def broadcast_new_task(tweet_url, reward):
     # Create the new task document
     task_doc = {
         "task_id": next_task_id,
-        "tweet_url": tweet_url,
+        "url": tweet_url,  # Changed from "tweet_url" to "url" for consistency with v3
         "reward": reward,
-        "created_at": datetime.utcnow(),
+        "created_at": time.time(),  # Changed to time.time() for consistency
         "status": "active"
     }
     tasks_col.insert_one(task_doc)
+    
+    # Initialize claims record
+    claims_col.insert_one({"task_id": next_task_id, "telegram_ids": []})
 
     # Prepare broadcast message
     message_text = (
@@ -1398,11 +1478,14 @@ async def broadcast_new_task(tweet_url, reward):
                 parse_mode=ParseMode.HTML
             )
             sent_count += 1
+            print(f"✅ [DEBUG] Task #{next_task_id} sent to user {user['telegram_id']}")
         except Exception as e:
             failed_count += 1
             print(f"❌ Could not send to {user.get('telegram_id')}: {e}")
+            logger.warning(f"Failed to send task to user {user['telegram_id']}: {e}")
 
     print(f"✅ Broadcast complete: {sent_count} sent, {failed_count} failed.")
+    logger.info(f"Task #{next_task_id} broadcast complete: {sent_count} sent, {failed_count} failed")
     return next_task_id, sent_count, failed_count
 
 # ---------------- ADD TASK (Admin) ----------------

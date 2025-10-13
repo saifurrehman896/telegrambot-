@@ -1,5 +1,5 @@
 # ...existing code...
-from flask import Flask, request, Response, render_template_string, url_for
+from flask import Flask, request, Response, render_template_string, url_for, redirect
 from pymongo import MongoClient
 from dotenv import load_dotenv
 import os
@@ -7,11 +7,12 @@ import math
 import csv
 import io
 import time
-from telegram.ext import Application
-from telegram import Bot
-from v4_bot import broadcast_new_task
+from telegram import Bot, InlineKeyboardButton, InlineKeyboardMarkup
+from telegram.constants import ParseMode
 import asyncio
-from telegram import Bot
+import logging
+
+logger = logging.getLogger(__name__)
 
 
 
@@ -20,6 +21,7 @@ load_dotenv()
 MONGO_URI = os.getenv("MONGO_URI")
 ADMINS = [int(x) for x in os.getenv("ADMINS", "").split(",") if x.strip()]
 DASH_TOKEN = os.getenv("ADMIN_DASH_TOKEN", "")  # set a secret token in .env
+TELEGRAM_TOKEN = os.getenv("TELEGRAM_TOKEN")
 
 if not MONGO_URI:
     raise RuntimeError("MONGO_URI not set in environment")
@@ -31,6 +33,65 @@ claims_col = db["claims"]
 tasks_col = db["tasks"]
 
 app = Flask(__name__)
+
+# Initialize Telegram bot
+bot = Bot(token=TELEGRAM_TOKEN)
+
+
+async def broadcast_new_task(tweet_url, reward):
+    """Create and broadcast a new task to all users."""
+    # Generate auto-incrementing task_id
+    last_task = tasks_col.find_one(sort=[("task_id", -1)])
+    next_task_id = (last_task["task_id"] + 1) if last_task and "task_id" in last_task else 1
+
+    # Create the new task document
+    task_doc = {
+        "task_id": next_task_id,
+        "url": tweet_url,
+        "reward": reward,
+        "created_at": time.time(),
+        "status": "active"
+    }
+    tasks_col.insert_one(task_doc)
+    
+    # Initialize claims record
+    claims_col.insert_one({"task_id": next_task_id, "telegram_ids": []})
+
+    # Prepare broadcast message
+    message_text = (
+        f"📢 <b>New Task #{next_task_id}!</b>\n\n"
+        f"💬 Comment <code>$Broke</code> and Retweet this post.\n"
+        f"💰 Reward: <b>{reward} Broke Coin</b>\n"
+        f"🔗 {tweet_url}"
+    )
+
+    keyboard = [
+        [
+            InlineKeyboardButton("Go to Post", url=tweet_url),
+            InlineKeyboardButton("Verify", callback_data=f"verify|{next_task_id}|0")
+        ]
+    ]
+    reply_markup = InlineKeyboardMarkup(keyboard)
+
+    users = list(users_col.find({}))
+    sent_count, failed_count = 0, 0
+
+    for user in users:
+        try:
+            await bot.send_message(
+                chat_id=user["telegram_id"],
+                text=message_text,
+                reply_markup=reply_markup,
+                parse_mode=ParseMode.HTML
+            )
+            sent_count += 1
+            logger.info(f"Task #{next_task_id} sent to user {user['telegram_id']}")
+        except Exception as e:
+            failed_count += 1
+            logger.warning(f"Failed to send task to user {user['telegram_id']}: {e}")
+
+    logger.info(f"Task #{next_task_id} broadcast complete: {sent_count} sent, {failed_count} failed")
+    return next_task_id, sent_count, failed_count
 
 
 def check_auth():
@@ -226,7 +287,7 @@ def index():
                 <div class="col">
                   <div class="p-2 bg-white rounded text-dark">
                     <strong>{{ total_balance_fmt }}</strong> Broke
-                    <span class="small-muted d-block">Total balance</span>
+                    <span class="small-muted d-block">Total Spendings</span>
                   </div>
                 </div>
               </div>
@@ -537,14 +598,12 @@ def add_task():
         # Run async broadcast
         loop = asyncio.new_event_loop()
         asyncio.set_event_loop(loop)
-        context = type("Ctx", (), {"bot": bot})()
         task_id, sent_count, failed_count = loop.run_until_complete(
-    broadcast_new_task(tweet_url, reward)
-)
-
+            broadcast_new_task(tweet_url, reward)
+        )
         loop.close()
 
-        msg = f"✅ Task #{task_id} added and sent to {sent_count} users."
+        msg = f"✅ Task #{task_id} added and sent to {sent_count} users ({failed_count} failed)."
         return render_template_string(
             BASE_TEMPLATE.replace("{% block content %}{% endblock %}", f"""
             <div class='alert alert-success mt-4'>{msg}</div>
@@ -576,34 +635,6 @@ def add_task():
     )
 
 
-# Assuming your Telegram bot token is loaded in environment variables
-bot_token = os.getenv("TELEGRAM_TOKEN")
-bot = Bot(token=bot_token)
-
-@app.route("/add_task", methods=["POST"])
-def add_task_web():
-    token = request.args.get("token", "")
-    if token != DASH_TOKEN:
-        return Response("Unauthorized", status=403)
-
-    tweet_url = request.form.get("task_url", "").strip()
-    reward = float(request.form.get("reward", 0))
-
-    if not tweet_url or reward <= 0:
-        return Response("Invalid task data", status=400)
-
-    # Run async broadcast in background
-    loop = asyncio.new_event_loop()
-    asyncio.set_event_loop(loop)
-    task_id, sent_count, failed_count = loop.run_until_complete(
-        broadcast_new_task(tweet_url, reward)
-    )
-    loop.close()
-
-
-    return redirect(f"/?token={token}&msg=Task+{task_id}+sent+({sent_count}+users)")
-
 if __name__ == "__main__":
     port = int(os.getenv("DASH_PORT", "8000"))
     app.run(host="0.0.0.0", port=port, debug=False)
-# ...existing code...
