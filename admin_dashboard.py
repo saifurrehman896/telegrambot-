@@ -241,6 +241,10 @@ def index():
     total_balance_fmt = f"{int(total_balance):,}"
     total_tasks = tasks_col.count_documents({})
     total_claims = claims_col.count_documents({})
+    
+    # Get current minimum withdrawal setting
+    config = db.config.find_one({"key": "min_withdraw"})
+    current_min_withdraw = config.get("value", 1000) if config else 1000
 
     top_users = list(users_col.find({}).sort("balance", -1).limit(8))
     for u in top_users:
@@ -341,7 +345,7 @@ def index():
 
         {% if token == DASH_TOKEN %}
         <div class="row mt-4">
-          <div class="col-12 col-md-6 mx-auto">
+          <div class="col-12 col-md-6">
             <div class="card p-4">
               <h5 class="mb-3 text-warning">➕ Add New Task</h5>
               <form method="post" action="{{ url_for('add_task') }}?token={{ token }}">
@@ -354,6 +358,20 @@ def index():
                   <input type="number" step="0.01" name="reward" class="form-control" required placeholder="5">
                 </div>
                 <button type="submit" class="btn btn-success">Add Task</button>
+              </form>
+            </div>
+          </div>
+          
+          <div class="col-12 col-md-6">
+            <div class="card p-4">
+              <h5 class="mb-3 text-info">⚙️ Bot Configuration</h5>
+              <form method="post" action="{{ url_for('set_min_withdraw') }}?token={{ token }}">
+                <div class="mb-3">
+                  <label class="form-label fw-semibold">Minimum Withdrawal (Broke Coins)</label>
+                  <input type="number" name="min_withdraw" class="form-control" required placeholder="1000" value="{{ current_min_withdraw }}">
+                  <div class="form-text">Users need this amount to withdraw coins</div>
+                </div>
+                <button type="submit" class="btn btn-primary">Update Setting</button>
               </form>
             </div>
           </div>
@@ -380,6 +398,7 @@ def index():
         total_balance_fmt=total_balance_fmt,
         top_users=top_users,
         token=token,
+        current_min_withdraw=current_min_withdraw,
         labels=labels,
         userdata=users_by_day,
         now=time.strftime('%Y-%m-%d %H:%M:%S UTC', time.gmtime()),
@@ -580,6 +599,48 @@ def export_csv():
         ])
     output = si.getvalue()
     return Response(output, mimetype="text/csv", headers={"Content-Disposition":"attachment;filename=users_export.csv"})
+
+
+@app.route("/set_min_withdraw", methods=["POST"])
+def set_min_withdraw():
+    token = request.args.get("token", "")
+    if token != DASH_TOKEN:
+        return Response("Unauthorized", status=401)
+    
+    try:
+        min_withdraw = int(request.form.get("min_withdraw"))
+        if min_withdraw < 1:
+            return render_template_string(
+                BASE_TEMPLATE.replace("{% block content %}{% endblock %}", """
+                <div class='alert alert-danger mt-4'>Minimum withdrawal must be at least 1</div>
+                <a href='/?token={{ token }}' class='btn btn-primary mt-3'>⬅️ Back to Dashboard</a>
+                """),
+                token=token
+            )
+        
+        # Update or insert the configuration
+        db.config.update_one(
+            {"key": "min_withdraw"},
+            {"$set": {"key": "min_withdraw", "value": min_withdraw, "updated_at": time.time()}},
+            upsert=True
+        )
+        
+        msg = f"✅ Minimum withdrawal updated to {min_withdraw:,} Broke Coins"
+        return render_template_string(
+            BASE_TEMPLATE.replace("{% block content %}{% endblock %}", f"""
+            <div class='alert alert-success mt-4'>{msg}</div>
+            <a href='/?token={token}' class='btn btn-primary mt-3'>⬅️ Back to Dashboard</a>
+            """),
+            token=token
+        )
+    except Exception as e:
+        return render_template_string(
+            BASE_TEMPLATE.replace("{% block content %}{% endblock %}", f"""
+            <div class='alert alert-danger mt-4'>Error: {str(e)}</div>
+            <a href='/?token={token}' class='btn btn-primary mt-3'>⬅️ Back to Dashboard</a>
+            """),
+            token=token
+        )
 
 
 @app.route("/add_task", methods=["GET", "POST"])

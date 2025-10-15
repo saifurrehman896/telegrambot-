@@ -157,6 +157,15 @@ except Exception as e:
 
 # ---------------- HELPERS ----------------
 
+def get_min_withdraw():
+    """Get minimum withdrawal amount from database configuration"""
+    try:
+        config = db.config.find_one({"key": "min_withdraw"})
+        return config.get("value", 1000) if config else 1000
+    except Exception as e:
+        logger.error(f"Error getting min_withdraw config: {e}")
+        return 1000  # fallback to default
+
 SELENIUM_WORKERS = int(os.getenv("SELENIUM_WORKERS", "3"))
 EXECUTOR = ThreadPoolExecutor(max_workers=SELENIUM_WORKERS)
 logger.info(f"Configured Selenium worker pool size: {SELENIUM_WORKERS}")
@@ -545,7 +554,7 @@ async def withdraw(update: Update, context: ContextTypes.DEFAULT_TYPE):
             return
 
         args = context.args or []
-        MIN_WITHDRAW = 50000
+        MIN_WITHDRAW = get_min_withdraw()
 
         if args:
             # user provided amount directly with command
@@ -637,7 +646,7 @@ async def _process_withdraw_request(message_or_query, telegram_id: int, amount: 
             else:
                 payout_error = "Payout service is not enabled."
         else:
-            payout_error = "No wallet set. Please set your wallet with /wallet <address> and contact support."
+            payout_error = "No wallet set. Please set your Solana wallet with /wallet <address> and contact support."
 
         # update latest payout entry (the most recent pending we just pushed)
         update_fields = {}
@@ -1101,7 +1110,7 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
             except Exception:
                 await safe_reply(update.message, "❌ Invalid amount. Please send a numeric value like: 50000")
                 return
-            MIN_WITHDRAW = 50000
+            MIN_WITHDRAW = get_min_withdraw()
             await _process_withdraw_request(update.message, telegram_id, amount, MIN_WITHDRAW)
             return
 
@@ -1203,9 +1212,9 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
                     await safe_reply(
                         update.message,
                         f"💰 Your balance: {user_balance} Broke Coins.\n\n"
-                        "Minimum withdrawal is 50,000 Broke Coins.\n\n"
+                        f"Minimum withdrawal is {get_min_withdraw():,} Broke Coins.\n\n"
                         "To withdraw, use the command:\n/withdraw <amount>\n\n"
-                        "Make sure your wallet is set with /wallet <address>."
+                        "Make sure your Solana wallet is set with /wallet <address>."
                     )
                 return
 
@@ -1349,7 +1358,7 @@ async def wallet(update: Update, context: ContextTypes.DEFAULT_TYPE):
             wallet_address = user.get("wallet_address")
             if wallet_address:
                 status_lines = [
-                    "💼 Your current payout wallet address:",
+                    "💼 Your current payout Solana wallet address:",
                     wallet_address,
                     "",
                     "Use /wallet <address> to update it."
@@ -1725,96 +1734,26 @@ async def button(update: Update, context: ContextTypes.DEFAULT_TYPE):
                     )
                     print(f"✅ [DEBUG] Claim recorded")
 
-                    # Attempt SPL payout if wallet is available
-                    wallet_address = user.get("wallet_address")
-                    payout_success = False
-                    payout_error = None
-                    payout_signature = None
-
-                    if wallet_address:
-                        print(f"💸 [DEBUG] Attempting SPL payout to {wallet_address} for user {telegram_id}...")
-                        if broke_payout_service.enabled():
-                            payout_func = partial(
-                                broke_payout_service.payout,
-                                wallet_address,
-                                reward
-                            )
-                            payout_success, payout_error, payout_signature = await loop.run_in_executor(
-                                None,
-                                payout_func
-                            )
-                        else:
-                            payout_error = "Payout service is not enabled."
-                            print(f"⚠️ [DEBUG] Payout service disabled for user {telegram_id}")
-                    else:
-                        payout_error = "Wallet address not set."
-                        print(f"⚠️ [DEBUG] No wallet on file for user {telegram_id}")
-
-                    if wallet_address and not payout_success and not payout_error:
-                        payout_error = "Unknown payout error."
-
+                    # Add reward to balance only (no immediate payout)
                     now_ts = time.time()
-                    payout_entry = {
-                        "task_id": task_id,
-                        "amount": reward,
-                        "timestamp": now_ts,
-                        "status": "sent" if payout_success else "pending",
-                    }
-                    if wallet_address:
-                        payout_entry["wallet"] = wallet_address
-                    if payout_signature:
-                        payout_entry["tx_signature"] = payout_signature
-                    if payout_error:
-                        payout_entry["error"] = payout_error
-
-                    # Add reward to balance and record payout attempt
                     print(f"💰 [DEBUG] Adding {reward} coins to user {telegram_id} balance...")
                     users_col.update_one(
                         {"telegram_id": telegram_id},
                         {
                             "$inc": {"balance": reward},
-                            "$set": {"updated_at": now_ts},
-                            "$push": {"payouts": payout_entry}
+                            "$set": {"updated_at": now_ts}
                         }
                     )
                     print(f"✅ [DEBUG] Balance updated: +{reward} coins")
                     logger.info(f"Added {reward} coins to user {telegram_id}")
 
-                    if wallet_address:
-                        if payout_success:
-                            logger.info(
-                                "✅ SPL payout sent for user %s (wallet=%s, task=%s, amount=%s, signature=%s)",
-                                telegram_id,
-                                wallet_address,
-                                task_id,
-                                reward,
-                                payout_signature,
-                            )
-                        else:
-                            logger.warning(
-                                "⚠️ SPL payout pending for user %s (task=%s): %s",
-                                telegram_id,
-                                task_id,
-                                payout_error,
-                            )
-
-                    message_lines = [
-                        "🎉 Verified successfully!",
-                        f"💰 {reward} Broke Coins added to your balance."
-                    ]
-
-                    if wallet_address:
-                        if payout_success and payout_signature:
-                            message_lines.append("🚀 SPL payout sent!")
-                            message_lines.append(f"🔗 Transaction signature: {payout_signature}")
-                        elif payout_success:
-                            message_lines.append("🚀 SPL payout sent! (Awaiting signature confirmation)")
-                        else:
-                            message_lines.append(f"⚠️ Reward payout pending: {payout_error}")
-                    else:
-                        message_lines.append("⚠️ Set your Solana wallet with /wallet <address> to receive payouts.")
-
-                    await safe_reply(query.message, "\n".join(message_lines))
+                    # Show congratulations message
+                    await safe_reply(
+                        query.message, 
+                        f"🎉 Congratulations! Verification is successful and {reward} Broke Coins are added to your balance.\n\n"
+                        f"💳 Your current balance: {int(user.get('balance', 0) + reward):,} Broke Coins\n\n"
+                        f"💸 Use /withdraw to withdraw your coins when you reach the minimum amount."
+                    )
                 else:
                     print(f"❌ [DEBUG] Verification FAILED for user {telegram_id} on task #{task_id}")
                     print(f"❌ [DEBUG] Reason: parent_link={bool(parent_link)}, task_url_match={task_url in parent_link if parent_link else False}, retweeted={retweeted}")
