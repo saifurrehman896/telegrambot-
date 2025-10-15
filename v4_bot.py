@@ -791,7 +791,7 @@ def scrape_replies(username, keyword="$Broke", login_user=None, login_pass=None,
         
         print("⏳ [DEBUG] Waiting 20 seconds for page to load...")
         import random
-        time.sleep(20)
+        time.sleep(30)
         print("✅ [DEBUG] Page loaded")
 
         print("🔍 [DEBUG] Searching for tweets (CSS selector: 'article')...")
@@ -803,7 +803,7 @@ def scrape_replies(username, keyword="$Broke", login_user=None, login_pass=None,
         if len(tweets) == 0:
             print("⚠️ [DEBUG] No tweets found, refreshing page...")
             driver.refresh()
-            time.sleep(random.uniform(3, 5))
+            time.sleep(15)
             tweets = driver.find_elements(By.CSS_SELECTOR, "article")
             print(f"🔄 [DEBUG] After refresh: Found {len(tweets)} tweets")
         parent_link = None
