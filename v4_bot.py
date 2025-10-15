@@ -6,7 +6,10 @@ import time
 import subprocess
 import tempfile
 import secrets
-
+import random
+import string
+from PIL import Image, ImageDraw, ImageFont
+import io
 
 import requests
 from pymongo import MongoClient, ReturnDocument
@@ -166,11 +169,62 @@ def get_min_withdraw():
         logger.error(f"Error getting min_withdraw config: {e}")
         return 1000  # fallback to default
 
+def generate_captcha():
+    """Generate a captcha image with random numbers"""
+    try:
+        # Generate random 4-digit number
+        captcha_text = ''.join(random.choices(string.digits, k=4))
+        
+        # Create image
+        width, height = 200, 80
+        image = Image.new('RGB', (width, height), color='white')
+        draw = ImageDraw.Draw(image)
+        
+        # Try to use a default font, fallback to basic if not available
+        try:
+            font = ImageFont.truetype("arial.ttf", 36)
+        except:
+            try:
+                font = ImageFont.truetype("/System/Library/Fonts/Arial.ttf", 36)
+            except:
+                font = ImageFont.load_default()
+        
+        # Draw the text with some random positioning and rotation
+        text_bbox = draw.textbbox((0, 0), captcha_text, font=font)
+        text_width = text_bbox[2] - text_bbox[0]
+        text_height = text_bbox[3] - text_bbox[1]
+        
+        x = (width - text_width) // 2 + random.randint(-10, 10)
+        y = (height - text_height) // 2 + random.randint(-5, 5)
+        
+        # Draw text with random color
+        color = (random.randint(0, 100), random.randint(0, 100), random.randint(0, 100))
+        draw.text((x, y), captcha_text, fill=color, font=font)
+        
+        # Add some noise lines
+        for _ in range(3):
+            x1, y1 = random.randint(0, width), random.randint(0, height)
+            x2, y2 = random.randint(0, width), random.randint(0, height)
+            draw.line([(x1, y1), (x2, y2)], fill=(random.randint(100, 200), random.randint(100, 200), random.randint(100, 200)), width=2)
+        
+        # Save to bytes
+        img_bytes = io.BytesIO()
+        image.save(img_bytes, format='PNG')
+        img_bytes.seek(0)
+        
+        return captcha_text, img_bytes
+    except Exception as e:
+        logger.error(f"Error generating captcha: {e}")
+        # Fallback: return simple text captcha
+        captcha_text = ''.join(random.choices(string.digits, k=4))
+        return captcha_text, None
+
 SELENIUM_WORKERS = int(os.getenv("SELENIUM_WORKERS", "3"))
 EXECUTOR = ThreadPoolExecutor(max_workers=SELENIUM_WORKERS)
 logger.info(f"Configured Selenium worker pool size: {SELENIUM_WORKERS}")
 admin_pending_add = set()
 withdraw_pending = set()
+captcha_pending = {}  # {telegram_id: {"username": str, "captcha_code": str}}
 BOT_TOKEN = TELEGRAM_TOKEN  # Alias for consistency
 # ---------------- HELPERS ----------------
 
@@ -1023,7 +1077,11 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
             )
         else:
             keyboard = ReplyKeyboardMarkup(
-                [["Check balance", "Menu"]],
+                [
+                    ["Check balance", "Referral link"],
+                    ["Set wallet", "Withdraw payment"],
+                    ["Contact support"]
+                ],
                 resize_keyboard=True,
                 one_time_keyboard=False
             )
@@ -1174,23 +1232,6 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 await balance(update, context)
                 return
 
-            if lowered == "menu":
-                # Show expanded menu to the user
-                menu_kb = ReplyKeyboardMarkup(
-                    [
-                        ["Check balance", "Referral link"],
-                        ["Set wallet", "Withdraw payment"],
-                        ["Contact support", "Back"]
-                    ],
-                    resize_keyboard=True,
-                    one_time_keyboard=False
-                )
-                await safe_reply(
-                    update.message,
-                    "📋 Menu — choose an option:",
-                    reply_markup=menu_kb
-                )
-                return
 
             if lowered in ("referral link", "referral"):
                 try:
@@ -1204,29 +1245,45 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 return
 
             if lowered == "withdraw payment":
-                # Basic withdraw instruction / stub — extend with actual withdraw flow if needed
                 user_balance = user.get("balance", 0)
-                if user_balance <= 0:
-                    await safe_reply(update.message, "💰 You have no balance to withdraw.")
-                else:
+                min_withdraw = get_min_withdraw()
+                
+                if user_balance < min_withdraw:
                     await safe_reply(
                         update.message,
-                        f"💰 Your balance: {user_balance} Broke Coins.\n\n"
-                        f"Minimum withdrawal is {get_min_withdraw():,} Broke Coins.\n\n"
-                        "To withdraw, use the command:\n/withdraw <amount>\n\n"
-                        "Make sure your Solana wallet is set with /wallet <address>."
+                        f"❌ You do not have the minimum withdrawal amount.\n\n"
+                        f"💰 Your balance: {int(user_balance):,} Broke Coins\n"
+                        f"💸 Minimum withdrawal: {min_withdraw:,} Broke Coins\n\n"
+                        f"Complete more tasks to earn {min_withdraw - int(user_balance):,} more Broke Coins!"
                     )
+                    return
+                
+                # Check if wallet is set
+                wallet_address = user.get("wallet_address")
+                if not wallet_address:
+                    await safe_reply(
+                        update.message,
+                        f"❌ No Solana wallet set!\n\n"
+                        f"💰 Your balance: {int(user_balance):,} Broke Coins\n"
+                        f"💸 Minimum withdrawal: {min_withdraw:,} Broke Coins\n\n"
+                        f"Please set your Solana wallet first using /wallet <address>"
+                    )
+                    return
+                
+                # Start withdrawal flow
+                await safe_reply(
+                    update.message,
+                    f"💸 Withdrawal Request\n\n"
+                    f"💰 Your balance: {int(user_balance):,} Broke Coins\n"
+                    f"💳 Wallet: {wallet_address[:8]}...{wallet_address[-8:]}\n"
+                    f"💸 Minimum: {min_withdraw:,} Broke Coins\n\n"
+                    f"Enter the amount you want to withdraw:"
+                )
+                
+                # Add user to withdrawal pending
+                withdraw_pending.add(telegram_id)
                 return
 
-            if lowered == "back":
-                # return to main keyboard
-                main_kb = ReplyKeyboardMarkup(
-                    [["Check balance", "Menu"]],
-                    resize_keyboard=True,
-                    one_time_keyboard=False
-                )
-                await safe_reply(update.message, "Returned to main menu.", reply_markup=main_kb)
-                return
 
             if lowered == "set wallet":
                 await safe_reply(
@@ -1255,9 +1312,14 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 return
 
             # If none of the above and not a command, show the main keyboard for regular users
-            if not text.startswith("/"):
+            # But only if user is not in any pending flow
+            if not text.startswith("/") and telegram_id not in withdraw_pending and telegram_id not in admin_pending_add:
                 keyboard = ReplyKeyboardMarkup(
-                    [["Check balance", "Menu"]],
+                    [
+                        ["Check balance", "Referral link"],
+                        ["Set wallet", "Withdraw payment"],
+                        ["Contact support"]
+                    ],
                     resize_keyboard=True,
                     one_time_keyboard=False
                 )
@@ -1270,40 +1332,98 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
         # --- Not registered yet ---
         if not user:
-            print(f"🔍 [DEBUG] User {telegram_id} not found in database, attempting registration...")
-            # Assume this is a username registration attempt
-            username = text.strip().replace("@", "")
-            if username and len(username) > 0:
-                print(f"✅ [DEBUG] Registering user {telegram_id} with X username: @{username}")
-                logger.info(f"Registering user {telegram_id} with X username: @{username}")
-                users_col.insert_one({
-                    "telegram_id": telegram_id,
-                    "x_username": username,
-                    "balance": 0,
-                    "registered_at": time.time()
-                })
-
-                # Choose keyboard based on admin status
-                if telegram_id in ADMINS:
-                    keyboard = ReplyKeyboardMarkup(
-                        [["Add task", "View users"]],
-                        resize_keyboard=True,
-                        one_time_keyboard=False
+            # Check if user is in captcha verification process
+            if telegram_id in captcha_pending:
+                # User is verifying captcha
+                captcha_data = captcha_pending[telegram_id]
+                if text.strip() == captcha_data["captcha_code"]:
+                    # Captcha correct, complete registration
+                    username = captcha_data["username"]
+                    print(f"✅ [DEBUG] Captcha verified, registering user {telegram_id} with X username: @{username}")
+                    logger.info(f"Captcha verified, registering user {telegram_id} with X username: @{username}")
+                    
+                    users_col.insert_one({
+                        "telegram_id": telegram_id,
+                        "x_username": username,
+                        "balance": 0,
+                        "registered_at": time.time()
+                    })
+                    
+                    # Remove from captcha pending
+                    del captcha_pending[telegram_id]
+                    
+                    # Choose keyboard based on admin status
+                    if telegram_id in ADMINS:
+                        keyboard = ReplyKeyboardMarkup(
+                            [["Add task", "View users"]],
+                            resize_keyboard=True,
+                            one_time_keyboard=False
+                        )
+                    else:
+                        keyboard = ReplyKeyboardMarkup(
+                            [
+                                ["Check balance", "Referral link"],
+                                ["Set wallet", "Withdraw payment"],
+                                ["Contact support"]
+                            ],
+                            resize_keyboard=True,
+                            one_time_keyboard=False
+                        )
+                    
+                    await update.message.reply_text(
+                        f"✅ X username registered as @{username}\nYou can now start doing tasks!",
+                        reply_markup=keyboard
                     )
                 else:
-                    keyboard = ReplyKeyboardMarkup(
-                        [["Check balance", "Menu"]],
-                        resize_keyboard=True,
-                        one_time_keyboard=False
+                    # Captcha incorrect, generate new one
+                    await safe_reply(
+                        update.message,
+                        "❌ Incorrect captcha. Please try again.\n\n"
+                        "Enter the numbers you see in the image:"
                     )
+                    # Generate new captcha
+                    captcha_code, captcha_img = generate_captcha()
+                    captcha_pending[telegram_id]["captcha_code"] = captcha_code
+                    
+                    if captcha_img:
+                        await context.bot.send_photo(
+                            chat_id=update.message.chat_id,
+                            photo=InputFile(captcha_img, filename="captcha.png"),
+                            caption="🔢 Please enter the numbers you see in this image:"
+                        )
+                    else:
+                        await safe_reply(update.message, f"🔢 Please enter these numbers: {captcha_code}")
+                return
+            
+            # User is not in captcha process, assume this is username entry
+            print(f"🔍 [DEBUG] User {telegram_id} not found in database, starting registration...")
+            username = text.strip().replace("@", "")
+            if username and len(username) > 0:
+                print(f"🔍 [DEBUG] Username received: @{username}, generating captcha...")
+                logger.info(f"Username received from {telegram_id}: @{username}, generating captcha")
                 
-                await update.message.reply_text(
-                    f"✅ X username registered as @{username}\nYou can now start doing tasks!",
-                    reply_markup=keyboard
+                # Generate captcha
+                captcha_code, captcha_img = generate_captcha()
+                captcha_pending[telegram_id] = {
+                    "username": username,
+                    "captcha_code": captcha_code
+                }
+                
+                await safe_reply(
+                    update.message,
+                    f"✅ Username @{username} received!\n\n"
+                    "🔒 Please complete the captcha verification to continue:"
                 )
-                await update.message.reply_text(
-                    "💼 To receive Broke token rewards, share your Solana wallet with /wallet <address>."
-                )
+                
+                if captcha_img:
+                    await context.bot.send_photo(
+                        chat_id=update.message.chat_id,
+                        photo=InputFile(captcha_img, filename="captcha.png"),
+                        caption="🔢 Please enter the numbers you see in this image:"
+                    )
+                else:
+                    await safe_reply(update.message, f"🔢 Please enter these numbers: {captcha_code}")
+                return
             else:
                 await update.message.reply_text(
                     "❌ That does not look like a valid X username. Please send it without the @ symbol."
