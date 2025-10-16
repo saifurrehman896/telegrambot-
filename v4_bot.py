@@ -5,8 +5,8 @@ import shutil
 import time
 import subprocess
 import tempfile
-import secrets
 import random
+import secrets
 import string
 from PIL import Image, ImageDraw, ImageFont
 import io
@@ -393,11 +393,17 @@ def _get_chrome_driver(headless=True):
     options.add_argument("--window-size=1920,1080")
     options.add_argument("--disable-blink-features=AutomationControlled")
 
-    # Unique user-data-dir (avoids "profile already in use")
-    print("🔧 [DEBUG] Creating temporary Chrome profile...")
-    temp_profile = tempfile.mkdtemp(prefix="chrome-profile-")
+    # Unique user-data-dir with timestamp and random suffix to avoid conflicts
+    print("🔧 [DEBUG] Creating unique Chrome profile...")
+    timestamp = int(time.time() * 1000)  # milliseconds
+    random_suffix = ''.join(random.choices(string.ascii_lowercase + string.digits, k=8))
+    temp_profile = tempfile.mkdtemp(prefix=f"chrome-profile-{timestamp}-{random_suffix}-")
     print(f"📁 [DEBUG] Temp profile created at: {temp_profile}")
     options.add_argument(f"--user-data-dir={temp_profile}")
+
+    # Use random debugging port to avoid conflicts
+    debug_port = random.randint(9223, 9999)
+    options.add_argument(f"--remote-debugging-port={debug_port}")
 
     # User agent spoof (more realistic)
     print("🔧 [DEBUG] Setting user agent...")
@@ -407,21 +413,19 @@ def _get_chrome_driver(headless=True):
         "Chrome/119.0.0.0 Safari/537.36"
     )
     
-    # Additional stealth options
+    # Additional stealth options (removed duplicates)
     options.add_argument("--disable-web-security")
-    options.add_argument("--disable-features=VizDisplayCompositor")
     options.add_argument("--disable-extensions")
     options.add_argument("--no-first-run")
     options.add_argument("--disable-default-apps")
     options.add_argument("--disable-infobars")
-    options.add_argument("--disable-dev-shm-usage")
-    options.add_argument("--disable-gpu")
-    options.add_argument("--remote-debugging-port=9222")
+    options.add_argument("--disable-background-timer-throttling")
+    options.add_argument("--disable-backgrounding-occluded-windows")
+    options.add_argument("--disable-renderer-backgrounding")
+    options.add_argument("--disable-field-trial-config")
+    options.add_argument("--disable-ipc-flooding-protection")
     options.add_experimental_option("excludeSwitches", ["enable-automation"])
     options.add_experimental_option('useAutomationExtension', False)
-    
-    # Set window size to avoid mobile version
-    options.add_argument("--window-size=1920,1080")
 
     # Binary path (Google Chrome stable first, fallback to env)
     print("🔧 [DEBUG] Setting Chrome binary path...")
@@ -439,12 +443,20 @@ def _get_chrome_driver(headless=True):
     print("🚀 [DEBUG] Starting Chrome WebDriver...")
     try:
         driver = webdriver.Chrome(service=service, options=options)
+        # Store the profile path in the driver object for cleanup
+        driver._temp_profile = temp_profile
         print("✅ [DEBUG] Chrome driver initialized successfully")
         logger.info("✅ Chrome driver initialized successfully")
         return driver
     except Exception as e:
         print(f"❌ [DEBUG] Failed to start Chrome driver: {e}")
         logger.error(f"Failed to start Chrome driver: {e}")
+        # Clean up temp profile if driver creation failed
+        try:
+            shutil.rmtree(temp_profile, ignore_errors=True)
+            print(f"🧹 [DEBUG] Cleaned up failed profile: {temp_profile}")
+        except Exception as cleanup_err:
+            print(f"⚠️ [DEBUG] Failed to cleanup temp profile: {cleanup_err}")
         raise
 
 
@@ -494,6 +506,16 @@ def verify_task_worker(username, task_url, login_user, login_pass, headless=True
                 print("🧹 [DEBUG] Disposing dedicated driver...")
                 driver.quit()
                 print("✅ [DEBUG] Dedicated driver disposed")
+                
+                # Clean up temporary profile directory
+                if hasattr(driver, '_temp_profile') and driver._temp_profile:
+                    try:
+                        shutil.rmtree(driver._temp_profile, ignore_errors=True)
+                        print(f"🧹 [DEBUG] Cleaned up temp profile: {driver._temp_profile}")
+                    except Exception as profile_cleanup_err:
+                        print(f"⚠️ [DEBUG] Failed to cleanup temp profile: {profile_cleanup_err}")
+                        logger.warning(f"Failed to cleanup temp profile: {profile_cleanup_err}")
+                        
             except Exception as clean_err:
                 print(f"⚠️ [DEBUG] Error during driver cleanup: {clean_err}")
                 logger.warning(f"Error during driver cleanup: {clean_err}")
@@ -872,6 +894,16 @@ def scrape_replies(username, keyword="$Broke", login_user=None, login_pass=None,
                 driver.quit()
                 print("✅ [DEBUG] Driver closed successfully")
                 logger.debug("Driver closed")
+                
+                # Clean up temporary profile directory
+                if hasattr(driver, '_temp_profile') and driver._temp_profile:
+                    try:
+                        shutil.rmtree(driver._temp_profile, ignore_errors=True)
+                        print(f"🧹 [DEBUG] Cleaned up temp profile: {driver._temp_profile}")
+                    except Exception as profile_cleanup_err:
+                        print(f"⚠️ [DEBUG] Failed to cleanup temp profile: {profile_cleanup_err}")
+                        logger.warning(f"Failed to cleanup temp profile: {profile_cleanup_err}")
+                        
             except Exception as e:
                 print(f"⚠️ [DEBUG] Error during cleanup: {e}")
                 logger.warning(f"Error during cleanup: {e}")
@@ -968,6 +1000,16 @@ def check_retweet(username, task_url, login_user=None, login_pass=None, headless
                 driver.quit()
                 print("✅ [DEBUG] Driver closed successfully")
                 logger.debug("Driver closed")
+                
+                # Clean up temporary profile directory
+                if hasattr(driver, '_temp_profile') and driver._temp_profile:
+                    try:
+                        shutil.rmtree(driver._temp_profile, ignore_errors=True)
+                        print(f"🧹 [DEBUG] Cleaned up temp profile: {driver._temp_profile}")
+                    except Exception as profile_cleanup_err:
+                        print(f"⚠️ [DEBUG] Failed to cleanup temp profile: {profile_cleanup_err}")
+                        logger.warning(f"Failed to cleanup temp profile: {profile_cleanup_err}")
+                        
             except Exception as e:
                 print(f"⚠️ [DEBUG] Error during cleanup: {e}")
                 logger.warning(f"Error during cleanup: {e}")
