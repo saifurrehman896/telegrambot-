@@ -9,6 +9,5 @@ psutil
 flask
 solana>=0.36.0
 solders>=0.26.0
-spl
 base58
 Pillow
