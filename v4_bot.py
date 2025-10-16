@@ -8,6 +8,8 @@ import tempfile
 import random
 import secrets
 import string
+import psutil
+import signal
 from PIL import Image, ImageDraw, ImageFont
 import io
 
@@ -357,6 +359,30 @@ def _resolve_chromedriver_service():
     print("❌ [DEBUG] No ChromeDriver available")
     raise RuntimeError("No ChromeDriver available")
 
+def _kill_chrome_processes():
+    """Kill any existing Chrome/Chromium processes to prevent conflicts."""
+    try:
+        print("🧹 [DEBUG] Checking for existing Chrome processes...")
+        killed_count = 0
+        for proc in psutil.process_iter(['pid', 'name', 'cmdline']):
+            try:
+                if proc.info['name'] and any(chrome_name in proc.info['name'].lower() for chrome_name in ['chrome', 'chromium', 'chromedriver']):
+                    print(f"🔫 [DEBUG] Killing process: {proc.info['name']} (PID: {proc.info['pid']})")
+                    proc.kill()
+                    killed_count += 1
+            except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.ZombieProcess):
+                pass
+        
+        if killed_count > 0:
+            print(f"🧹 [DEBUG] Killed {killed_count} Chrome-related processes")
+            time.sleep(2)  # Give processes time to fully terminate
+        else:
+            print("✅ [DEBUG] No Chrome processes found")
+            
+    except Exception as e:
+        print(f"⚠️ [DEBUG] Error killing Chrome processes: {e}")
+        logger.warning(f"Error killing Chrome processes: {e}")
+
 def _log_browser_versions():
     try:
         print("🔍 [DEBUG] Fetching browser version info...")
@@ -370,94 +396,118 @@ def _log_browser_versions():
         print(f"⚠️ [DEBUG] Could not fetch version info: {e}")
         logger.warning(f"Could not fetch version info: {e}")
 
-def _get_chrome_driver(headless=True):
-    """Initialize Chrome/Chromium WebDriver with appropriate options."""
+def _get_chrome_driver(headless=True, max_retries=3):
+    """Initialize Chrome/Chromium WebDriver with appropriate options and retry logic."""
     print(f"🚀 [DEBUG] Initializing Chrome driver (headless={headless})...")
     logger.info(f"Initializing Chrome driver (headless={headless})...")
     
-    print("🔧 [DEBUG] Setting up Chrome options...")
-    options = webdriver.ChromeOptions()
-
-    # Headless mode
-    if headless:
-        print("🔧 [DEBUG] Adding headless mode...")
-        options.add_argument("--headless=new")
-
-    # Critical flags
-    print("🔧 [DEBUG] Adding critical Chrome flags...")
-    options.add_argument("--no-sandbox")
-    options.add_argument("--disable-dev-shm-usage")
-    options.add_argument("--disable-gpu")
-    options.add_argument("--disable-software-rasterizer")
-    options.add_argument("--disable-features=VizDisplayCompositor")
-    options.add_argument("--window-size=1920,1080")
-    options.add_argument("--disable-blink-features=AutomationControlled")
-
-    # Unique user-data-dir with timestamp and random suffix to avoid conflicts
-    print("🔧 [DEBUG] Creating unique Chrome profile...")
-    timestamp = int(time.time() * 1000)  # milliseconds
-    random_suffix = ''.join(random.choices(string.ascii_lowercase + string.digits, k=8))
-    temp_profile = tempfile.mkdtemp(prefix=f"chrome-profile-{timestamp}-{random_suffix}-")
-    print(f"📁 [DEBUG] Temp profile created at: {temp_profile}")
-    options.add_argument(f"--user-data-dir={temp_profile}")
-
-    # Use random debugging port to avoid conflicts
-    debug_port = random.randint(9223, 9999)
-    options.add_argument(f"--remote-debugging-port={debug_port}")
-
-    # User agent spoof (more realistic)
-    print("🔧 [DEBUG] Setting user agent...")
-    options.add_argument(
-        "--user-agent=Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-        "AppleWebKit/537.36 (KHTML, like Gecko) "
-        "Chrome/119.0.0.0 Safari/537.36"
-    )
-    
-    # Additional stealth options (removed duplicates)
-    options.add_argument("--disable-web-security")
-    options.add_argument("--disable-extensions")
-    options.add_argument("--no-first-run")
-    options.add_argument("--disable-default-apps")
-    options.add_argument("--disable-infobars")
-    options.add_argument("--disable-background-timer-throttling")
-    options.add_argument("--disable-backgrounding-occluded-windows")
-    options.add_argument("--disable-renderer-backgrounding")
-    options.add_argument("--disable-field-trial-config")
-    options.add_argument("--disable-ipc-flooding-protection")
-    options.add_experimental_option("excludeSwitches", ["enable-automation"])
-    options.add_experimental_option('useAutomationExtension', False)
-
-    # Binary path (Google Chrome stable first, fallback to env)
-    print("🔧 [DEBUG] Setting Chrome binary path...")
-    binary_path = _resolve_chrome_binary()
-    if binary_path:
-        options.binary_location = binary_path
-        print(f"✅ [DEBUG] Binary location set to: {binary_path}")
-
-    # Service
-    print("🔧 [DEBUG] Setting up ChromeDriver service...")
-    service = _resolve_chromedriver_service()
-
-    _log_browser_versions()
-    
-    print("🚀 [DEBUG] Starting Chrome WebDriver...")
-    try:
-        driver = webdriver.Chrome(service=service, options=options)
-        # Store the profile path in the driver object for cleanup
-        driver._temp_profile = temp_profile
-        print("✅ [DEBUG] Chrome driver initialized successfully")
-        logger.info("✅ Chrome driver initialized successfully")
-        return driver
-    except Exception as e:
-        print(f"❌ [DEBUG] Failed to start Chrome driver: {e}")
-        logger.error(f"Failed to start Chrome driver: {e}")
-        # Clean up temp profile if driver creation failed
+    for attempt in range(max_retries):
+        temp_profile = None
         try:
-            shutil.rmtree(temp_profile, ignore_errors=True)
-            print(f"🧹 [DEBUG] Cleaned up failed profile: {temp_profile}")
-        except Exception as cleanup_err:
-            print(f"⚠️ [DEBUG] Failed to cleanup temp profile: {cleanup_err}")
-        raise
+            print(f"🔄 [DEBUG] Attempt {attempt + 1}/{max_retries}")
+            
+            # Kill any existing Chrome processes on first attempt or after failures
+            if attempt > 0 or attempt == 0:
+                _kill_chrome_processes()
+            
+            print("🔧 [DEBUG] Setting up Chrome options...")
+            options = webdriver.ChromeOptions()
+
+            # Headless mode
+            if headless:
+                print("🔧 [DEBUG] Adding headless mode...")
+                options.add_argument("--headless=new")
+
+            # Critical flags
+            print("🔧 [DEBUG] Adding critical Chrome flags...")
+            options.add_argument("--no-sandbox")
+            options.add_argument("--disable-dev-shm-usage")
+            options.add_argument("--disable-gpu")
+            options.add_argument("--disable-software-rasterizer")
+            options.add_argument("--disable-features=VizDisplayCompositor")
+            options.add_argument("--window-size=1920,1080")
+            options.add_argument("--disable-blink-features=AutomationControlled")
+            options.add_argument("--disable-background-timer-throttling")
+            options.add_argument("--disable-backgrounding-occluded-windows")
+            options.add_argument("--disable-renderer-backgrounding")
+            options.add_argument("--disable-field-trial-config")
+            options.add_argument("--disable-ipc-flooding-protection")
+
+            # Unique user-data-dir with timestamp, random suffix, and attempt number
+            print("🔧 [DEBUG] Creating unique Chrome profile...")
+            timestamp = int(time.time() * 1000)  # milliseconds
+            random_suffix = ''.join(random.choices(string.ascii_lowercase + string.digits, k=8))
+            temp_profile = tempfile.mkdtemp(prefix=f"chrome-{timestamp}-{random_suffix}-attempt{attempt}-")
+            print(f"📁 [DEBUG] Temp profile created at: {temp_profile}")
+            options.add_argument(f"--user-data-dir={temp_profile}")
+
+            # Use random debugging port to avoid conflicts
+            debug_port = random.randint(9223, 9999)
+            options.add_argument(f"--remote-debugging-port={debug_port}")
+
+            # User agent spoof (more realistic)
+            print("🔧 [DEBUG] Setting user agent...")
+            options.add_argument(
+                "--user-agent=Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                "AppleWebKit/537.36 (KHTML, like Gecko) "
+                "Chrome/119.0.0.0 Safari/537.36"
+            )
+            
+            # Additional stealth options
+            options.add_argument("--disable-web-security")
+            options.add_argument("--disable-extensions")
+            options.add_argument("--no-first-run")
+            options.add_argument("--disable-default-apps")
+            options.add_argument("--disable-infobars")
+            options.add_experimental_option("excludeSwitches", ["enable-automation"])
+            options.add_experimental_option('useAutomationExtension', False)
+
+            # Binary path (Google Chrome stable first, fallback to env)
+            print("🔧 [DEBUG] Setting Chrome binary path...")
+            binary_path = _resolve_chrome_binary()
+            if binary_path:
+                options.binary_location = binary_path
+                print(f"✅ [DEBUG] Binary location set to: {binary_path}")
+
+            # Service
+            print("🔧 [DEBUG] Setting up ChromeDriver service...")
+            service = _resolve_chromedriver_service()
+
+            _log_browser_versions()
+            
+            print("🚀 [DEBUG] Starting Chrome WebDriver...")
+            driver = webdriver.Chrome(service=service, options=options)
+            
+            # Store the profile path in the driver object for cleanup
+            driver._temp_profile = temp_profile
+            print("✅ [DEBUG] Chrome driver initialized successfully")
+            logger.info("✅ Chrome driver initialized successfully")
+            return driver
+            
+        except Exception as e:
+            print(f"❌ [DEBUG] Attempt {attempt + 1} failed: {e}")
+            logger.error(f"Chrome driver attempt {attempt + 1} failed: {e}")
+            
+            # Clean up temp profile if driver creation failed
+            if temp_profile:
+                try:
+                    shutil.rmtree(temp_profile, ignore_errors=True)
+                    print(f"🧹 [DEBUG] Cleaned up failed profile: {temp_profile}")
+                except Exception as cleanup_err:
+                    print(f"⚠️ [DEBUG] Failed to cleanup temp profile: {cleanup_err}")
+            
+            # If this is the last attempt, raise the exception
+            if attempt == max_retries - 1:
+                print(f"💥 [DEBUG] All {max_retries} attempts failed")
+                raise
+            
+            # Wait before retrying with exponential backoff
+            wait_time = (2 ** attempt) + random.uniform(0, 1)
+            print(f"⏳ [DEBUG] Waiting {wait_time:.1f}s before retry...")
+            time.sleep(wait_time)
+    
+    # This should never be reached, but just in case
+    raise RuntimeError("Failed to create Chrome driver after all retries")
 
 
 
