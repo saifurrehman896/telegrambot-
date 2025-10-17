@@ -878,6 +878,97 @@ async def _process_withdraw_request(message_or_query, telegram_id: int, amount: 
 
 # ---------------- SELENIUM TASK VERIFICATION ----------------
 
+def process_thread_for_parent(driver, keyword, reply_link, task_url):
+    """Process a thread to find the parent tweet link"""
+    try:
+        print("🔍 [DEBUG] Searching for thread articles...")
+        thread = driver.find_elements(By.CSS_SELECTOR, "article")
+        print(f"✅ [DEBUG] Thread has {len(thread)} articles")
+        
+        # Debug: Show what each article contains
+        for i, article in enumerate(thread):
+            try:
+                article_text = article.text[:100] if article.text else "No text"
+                print(f"🔍 [DEBUG] Article {i}: {article_text}...")
+            except Exception as e:
+                print(f"🔍 [DEBUG] Article {i}: Could not extract text - {e}")
+
+        if len(thread) >= 2:
+            try:
+                print("🔍 [DEBUG] Looking for the parent tweet (the one being replied to)...")
+                
+                parent_link = None
+                
+                # Try to find the parent tweet by looking for tweets that don't contain the keyword
+                for i, article in enumerate(thread):
+                    try:
+                        article_text = article.text.lower()
+                        # Check if this article contains the keyword (this would be the reply)
+                        if keyword.lower() in article_text:
+                            print(f"🔍 [DEBUG] Article {i} contains keyword - this is the reply")
+                            continue
+                        
+                        # This article doesn't contain the keyword, so it's likely the parent
+                        print(f"🔍 [DEBUG] Article {i} doesn't contain keyword - checking if this is the parent...")
+                        article_link = article.find_element(By.CSS_SELECTOR, "a[href*='/status/']").get_attribute("href")
+                        
+                        # Verify this is different from the reply link
+                        if article_link != reply_link:
+                            parent_link = article_link
+                            print(f"✅ [DEBUG] Found parent link: {parent_link}")
+                            logger.info(f"✅ Found parent link: {parent_link}")
+                            break
+                        else:
+                            print(f"🔍 [DEBUG] Article {i} has same link as reply, skipping...")
+                            
+                    except Exception as e:
+                        print(f"⚠️ [DEBUG] Error processing article {i}: {e}")
+                        continue
+                
+                # Fallback: if we couldn't find the parent, try the traditional approach
+                if not parent_link:
+                    print("🔍 [DEBUG] Fallback: Using traditional thread[1] approach...")
+                    parent_link = thread[1].find_element(By.CSS_SELECTOR, "a[href*='/status/']").get_attribute("href")
+                    print(f"✅ [DEBUG] Found parent link (fallback): {parent_link}")
+                    logger.info(f"✅ Found parent link (fallback): {parent_link}")
+                    
+            except Exception as e:
+                print(f"❌ [DEBUG] Failed to extract parent link: {e}")
+                parent_link = None
+                
+            # Check if this parent link matches the task URL
+            if parent_link and task_url:
+                print(f"🔍 [DEBUG] Checking if parent link matches task URL...")
+                print(f"🔍 [DEBUG] Parent link: {parent_link}")
+                print(f"🔍 [DEBUG] Task URL: {task_url}")
+                
+                # Extract status IDs for comparison
+                parent_status_id = parent_link.split('/status/')[-1] if '/status/' in parent_link else None
+                task_status_id = task_url.split('/status/')[-1] if '/status/' in task_url else None
+                
+                print(f"🔍 [DEBUG] Parent status ID: {parent_status_id}")
+                print(f"🔍 [DEBUG] Task status ID: {task_status_id}")
+                
+                if parent_status_id and task_status_id and parent_status_id == task_status_id:
+                    print(f"✅ [DEBUG] Parent link matches task URL!")
+                    logger.info(f"✅ Parent link matches task URL: {parent_link}")
+                    return parent_link
+                else:
+                    print(f"❌ [DEBUG] Parent link does NOT match task URL")
+                    logger.warning(f"❌ Parent link does NOT match task URL: {parent_link} vs {task_url}")
+                    return None
+            elif not task_url:
+                print(f"⚠️ [DEBUG] No task URL provided for comparison")
+                return parent_link
+        else:
+            print(f"⚠️ [DEBUG] Thread has only {len(thread)} article(s), need at least 2")
+            return None
+            
+    except Exception as e:
+        print(f"❌ [DEBUG] Error processing thread: {e}")
+        logger.error(f"❌ Error processing thread: {e}")
+        return None
+
 def scrape_replies(username, keyword="$Broke", task_url=None, login_user=None, login_pass=None, headless=True, existing_driver=None):
     """Scrape user's replies to find keyword and return parent tweet link"""
     driver = existing_driver
@@ -940,15 +1031,27 @@ def scrape_replies(username, keyword="$Broke", task_url=None, login_user=None, l
             tweets = driver.find_elements(By.CSS_SELECTOR, "article")
             print(f"🔄 [DEBUG] After refresh: Found {len(tweets)} tweets")
         parent_link = None
+        current_url = driver.current_url  # Store original URL
+        processed_count = 0  # Track how many tweets we've processed
 
-        for idx, t in enumerate(tweets):
-            print(f"\n🔍 [DEBUG] Processing tweet #{idx+1}/{len(tweets)}...")
+        while processed_count < len(tweets):
+            # Get current tweets (re-find them in case we navigated away)
+            tweets = driver.find_elements(By.CSS_SELECTOR, "article")
+            
+            if processed_count >= len(tweets):
+                print(f"⚠️ [DEBUG] No more tweets to process")
+                break
+                
+            t = tweets[processed_count]
+            print(f"\n🔍 [DEBUG] Processing tweet #{processed_count+1}/{len(tweets)}...")
             text = t.text
             print(f"📝 [DEBUG] Tweet text preview: {text[:100]}...")
             
             if keyword.lower() in text.lower():
-                print(f"✅ [DEBUG] Found keyword '{keyword}' in tweet #{idx+1}")
-                logger.info(f"Found keyword '{keyword}' in tweet #{idx}")
+                print(f"✅ [DEBUG] Found keyword '{keyword}' in tweet #{processed_count+1}")
+                logger.info(f"Found keyword '{keyword}' in tweet #{processed_count}")
+                
+                # Extract reply link before navigating
                 try:
                     print("🔍 [DEBUG] Extracting reply link...")
                     reply_link = t.find_element(By.CSS_SELECTOR, "a[href*='/status/']").get_attribute("href")
@@ -957,108 +1060,34 @@ def scrape_replies(username, keyword="$Broke", task_url=None, login_user=None, l
                 except Exception as e:
                     print(f"❌ [DEBUG] Could not extract reply link: {e}")
                     logger.warning(f"Could not extract reply link: {e}")
+                    processed_count += 1
                     continue
 
+                # Navigate to the reply thread
                 print(f"🌐 [DEBUG] Navigating to reply: {reply_link}")
                 driver.get(reply_link)
                 print("⏳ [DEBUG] Waiting 5 seconds for thread to load...")
                 time.sleep(5)
                 print("✅ [DEBUG] Thread page loaded")
                 
-                print("🔍 [DEBUG] Searching for thread articles...")
-                thread = driver.find_elements(By.CSS_SELECTOR, "article")
-                print(f"✅ [DEBUG] Thread has {len(thread)} articles")
-                logger.debug(f"Thread has {len(thread)} articles")
+                # Process the thread to find parent link
+                parent_link = process_thread_for_parent(driver, keyword, reply_link, task_url)
                 
-                # Debug: Show what each article contains
-                for i, article in enumerate(thread):
-                    try:
-                        article_text = article.text[:100] if article.text else "No text"
-                        print(f"🔍 [DEBUG] Article {i}: {article_text}...")
-                    except Exception as e:
-                        print(f"🔍 [DEBUG] Article {i}: Could not extract text - {e}")
-
-                if len(thread) >= 2:
-                    try:
-                        print("🔍 [DEBUG] Looking for the parent tweet (the one being replied to)...")
-                        
-                        # We need to find the tweet that contains the original content, not the reply
-                        # The reply (with $Broke) should be the first article, parent should be the second
-                        parent_link = None
-                        
-                        # Try to find the parent tweet by looking for the "in reply to" indicator
-                        # or by checking which tweet is NOT the current user's reply
-                        for i, article in enumerate(thread):
-                            try:
-                                article_text = article.text.lower()
-                                # Check if this article contains the keyword (this would be the reply)
-                                if keyword.lower() in article_text:
-                                    print(f"🔍 [DEBUG] Article {i} contains keyword - this is the reply")
-                                    continue
-                                
-                                # This article doesn't contain the keyword, so it's likely the parent
-                                print(f"🔍 [DEBUG] Article {i} doesn't contain keyword - checking if this is the parent...")
-                                article_link = article.find_element(By.CSS_SELECTOR, "a[href*='/status/']").get_attribute("href")
-                                
-                                # Verify this is different from the reply link
-                                if article_link != reply_link:
-                                    parent_link = article_link
-                                    print(f"✅ [DEBUG] Found parent link: {parent_link}")
-                                    logger.info(f"✅ Found parent link: {parent_link}")
-                                    break
-                                else:
-                                    print(f"🔍 [DEBUG] Article {i} has same link as reply, skipping...")
-                                    
-                            except Exception as e:
-                                print(f"⚠️ [DEBUG] Error processing article {i}: {e}")
-                                continue
-                        
-                        # Fallback: if we couldn't find the parent, try the traditional approach
-                        if not parent_link:
-                            print("🔍 [DEBUG] Fallback: Using traditional thread[1] approach...")
-                            parent_link = thread[1].find_element(By.CSS_SELECTOR, "a[href*='/status/']").get_attribute("href")
-                            print(f"✅ [DEBUG] Found parent link (fallback): {parent_link}")
-                            logger.info(f"✅ Found parent link (fallback): {parent_link}")
-                            
-                    except Exception as e:
-                        print(f"❌ [DEBUG] Failed to extract parent link: {e}")
-                        parent_link = None
-                        
-                    # NEW: Check if this parent link matches the task URL
-                    if parent_link and task_url:
-                        print(f"🔍 [DEBUG] Checking if parent link matches task URL...")
-                        print(f"🔍 [DEBUG] Parent link: {parent_link}")
-                        print(f"🔍 [DEBUG] Task URL: {task_url}")
-                        
-                        # Extract status IDs for comparison
-                        parent_status_id = parent_link.split('/status/')[-1] if '/status/' in parent_link else None
-                        task_status_id = task_url.split('/status/')[-1] if '/status/' in task_url else None
-                        
-                        print(f"🔍 [DEBUG] Parent status ID: {parent_status_id}")
-                        print(f"🔍 [DEBUG] Task status ID: {task_status_id}")
-                        
-                        if parent_status_id and task_status_id and parent_status_id == task_status_id:
-                            print(f"✅ [DEBUG] Parent link matches task URL!")
-                            logger.info(f"✅ Parent link matches task URL: {parent_link}")
-                        else:
-                            print(f"❌ [DEBUG] Parent link does NOT match task URL")
-                            logger.warning(f"❌ Parent link does NOT match task URL: {parent_link} vs {task_url}")
-                            parent_link = None  # Reset since it doesn't match
-                            print(f"🔄 [DEBUG] Continuing search for matching parent link...")
-                            continue  # Continue searching for another tweet with the keyword
-                    elif not task_url:
-                        print(f"⚠️ [DEBUG] No task URL provided for comparison")
-                        break  # If no task URL, we can stop after finding any parent link
-                else:
-                    print(f"⚠️ [DEBUG] Thread has only {len(thread)} article(s), need at least 2")
-                    continue  # Continue searching for another tweet with the keyword
+                # Navigate back to original page to continue searching
+                print(f"🔄 [DEBUG] Navigating back to original page...")
+                driver.get(current_url)
+                time.sleep(3)  # Wait for page to reload
                 
                 # If we found a matching parent link, break out of the loop
                 if parent_link:
                     print(f"✅ [DEBUG] Found matching parent link, stopping search")
                     break
+                else:
+                    print(f"🔄 [DEBUG] Parent link didn't match, continuing search...")
+                    processed_count += 1
             else:
-                print(f"⏭️ [DEBUG] Keyword not found in tweet #{idx+1}, continuing...")
+                print(f"⏭️ [DEBUG] Keyword not found in tweet #{processed_count+1}, continuing...")
+                processed_count += 1
 
         if not parent_link:
             print(f"⚠️ [DEBUG] No tweet with keyword '{keyword}' found for @{username}")
