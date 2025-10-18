@@ -1324,26 +1324,26 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
             if not user.get("referral_code"):
                 get_or_create_referral_code(telegram_id)
 
-        # Prepare keyboard depending on admin status
-        if telegram_id in ADMINS:
-            keyboard = ReplyKeyboardMarkup(
-                [["Add task", "View users"]],
-                resize_keyboard=True,
-                one_time_keyboard=False
-            )
-        else:
-            keyboard = ReplyKeyboardMarkup(
-                [
-                    ["Check balance", "Referral link"],
-                    ["Set wallet", "Withdraw payment"],
-                    ["Contact support"]
-                ],
-                resize_keyboard=True,
-                one_time_keyboard=False
-            )
-
         # If user already registered (has X username), show keyboard and exit
         if user and user.get("x_username"):
+            # Prepare keyboard depending on admin status
+            if telegram_id in ADMINS:
+                keyboard = ReplyKeyboardMarkup(
+                    [["Add task", "View users"]],
+                    resize_keyboard=True,
+                    one_time_keyboard=False
+                )
+            else:
+                keyboard = ReplyKeyboardMarkup(
+                    [
+                        ["Check balance", "Referral link"],
+                        ["Set wallet", "Withdraw payment"],
+                        ["Contact support"]
+                    ],
+                    resize_keyboard=True,
+                    one_time_keyboard=False
+                )
+            
             await safe_reply(
                 update.message,
                 f"✅ You are already registered as @{user['x_username']}.\n"
@@ -1382,9 +1382,9 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 caption=caption,
                 parse_mode="Markdown"
             )
-            await safe_reply(update.message, "Use the buttons below to continue:", reply_markup=keyboard)
+            await safe_reply(update.message, "Please send your X username to continue:")
         else:
-            await safe_reply(update.message, text_msg, reply_markup=keyboard)
+            await safe_reply(update.message, text_msg)
 
     except Exception as e:
         logger.error("Error in start command: %s", e, exc_info=True)
@@ -1568,8 +1568,11 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 return
 
             # If none of the above and not a command, show the main keyboard for regular users
-            # But only if user is not in any pending flow
-            if not text.startswith("/") and telegram_id not in withdraw_pending and telegram_id not in admin_pending_add:
+            # But only if user is not in any pending flow AND has completed registration (has X username)
+            if (not text.startswith("/") and 
+                telegram_id not in withdraw_pending and 
+                telegram_id not in admin_pending_add and
+                user.get("x_username")):
                 keyboard = ReplyKeyboardMarkup(
                     [
                         ["Check balance", "Referral link"],
