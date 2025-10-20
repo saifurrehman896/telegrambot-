@@ -22,7 +22,7 @@ def run_bot():
     """Run the telegram bot"""
     try:
         print("🤖 Starting Telegram Bot...")
-        subprocess.run([sys.executable, "v6.py"], check=True)
+        subprocess.run([sys.executable, "v7.py"], check=True)
     except KeyboardInterrupt:
         print("🤖 Telegram Bot stopped")
     except Exception as e:
