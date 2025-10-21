@@ -300,7 +300,7 @@ def index():
 
           <div class="col-12 col-md-6">
             <div class="card p-3 h-100">
-              <h5>Users (top by balance)</h5>
+              <h5>Users (top 5 by balance)</h5>
               <div class="list-group list-group-flush">
                 {% for u in top_users %}
                   <div class="list-group-item d-flex justify-content-between align-items-center">
