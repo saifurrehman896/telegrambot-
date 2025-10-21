@@ -246,7 +246,7 @@ def index():
     config = db.config.find_one({"key": "min_withdraw"})
     current_min_withdraw = config.get("value", 1000) if config else 1000
 
-    top_users = list(users_col.find({}).sort("balance", -1).limit(8))
+    top_users = list(users_col.find({}).sort("balance", -1).limit(5))
     for u in top_users:
         u["balance_fmt"] = f"{int(u.get('balance', 0)):,}"
 
